@@ -3215,6 +3215,26 @@ class TelegramAdapter(BasePlatformAdapter):
         chat_type = str(getattr(chat, "type", "")).split(".")[-1].lower()
         return chat_type in ("group", "supergroup")
 
+    @classmethod
+    def _effective_message_thread_id(cls, message: Message) -> Optional[str]:
+        """Return ``message_thread_id`` with forum General-topic normalization.
+
+        Forum supergroup messages posted in the General topic arrive with
+        ``message_thread_id=None``, while Telegram itself addresses that
+        topic as thread id ``1``. Gates and skill-binding code must see the
+        same identifier in both directions, so normalize here.
+        """
+        raw = getattr(message, "message_thread_id", None)
+        if raw is not None:
+            return str(raw)
+        chat = getattr(message, "chat", None)
+        if chat is None:
+            return None
+        chat_type = str(getattr(chat, "type", "")).split(".")[-1].lower()
+        if chat_type in ("group", "supergroup") and getattr(chat, "is_forum", False):
+            return cls._GENERAL_TOPIC_THREAD_ID
+        return None
+
     def _is_reply_to_bot(self, message: Message) -> bool:
         if not self._bot or not getattr(message, "reply_to_message", None):
             return False
@@ -3233,45 +3253,45 @@ class TelegramAdapter(BasePlatformAdapter):
             yield getattr(message, "text", None) or "", getattr(message, "entities", None) or []
             yield getattr(message, "caption", None) or "", getattr(message, "caption_entities", None) or []
 
-        # Telegram parses mentions server-side and emits MessageEntity objects
-        # (type=mention for @username, type=text_mention for @FirstName targeting
-        # a user without a public username). Only those entities are authoritative —
-        # raw substring matches like "foo@hermes_bot.example" are not mentions
-        # (bug #12545). Entities also correctly handle @handles inside URLs, code
-        # blocks, and quoted text, where a regex scan would over-match.
+        # Telegram parses mentions server-side and emits MessageEntity objects;
+        # trust those rather than substring-scanning the raw text. A naive
+        # ``"@hermes_bot" in text`` would over-match: ``foo@hermes_bot.example``
+        # in a URL or code block is not a mention (bug #12545), while entities
+        # correctly delimit only the addressable spans.
+        #
+        # Three entity shapes count as addressing this bot:
+        #   - ``mention``:      inline ``@botname``
+        #   - ``text_mention``: tap-mention of a user that has no @username
+        #   - ``bot_command``:  ``/cmd@botname`` — Telegram's group command
+        #                       menu emits the whole token as a single
+        #                       bot_command entity (no separate mention).
+        #                       Accept only when the ``@suffix`` matches this
+        #                       bot; reject ``/cmd`` (no suffix) and
+        #                       ``/cmd@other_bot`` so multi-bot groups stay
+        #                       disambiguated under require_mention (#15415).
         for source_text, entities in _iter_sources():
             for entity in entities:
                 entity_type = str(getattr(entity, "type", "")).split(".")[-1].lower()
-                if entity_type == "mention" and expected:
-                    offset = int(getattr(entity, "offset", -1))
-                    length = int(getattr(entity, "length", 0))
-                    if offset < 0 or length <= 0:
-                        continue
-                    if source_text[offset:offset + length].strip().lower() == expected:
-                        return True
-                elif entity_type == "text_mention":
+                if entity_type == "text_mention":
                     user = getattr(entity, "user", None)
                     if user and getattr(user, "id", None) == bot_id:
                         return True
-                elif entity_type == "bot_command" and expected:
-                    # Telegram's official group-disambiguation form for slash
-                    # commands (``/cmd@botname``) is emitted as a single
-                    # ``bot_command`` entity covering the whole span — there
-                    # is no accompanying ``mention`` entity. Treat it as a
-                    # direct address to this bot when the ``@botname`` suffix
-                    # matches. This is the form Telegram's own command menu
-                    # autocomplete produces in groups, so dropping it at the
-                    # mention gate would break /new, /reset, /help, ... for
-                    # every group that has ``require_mention`` enabled (#15415).
-                    offset = int(getattr(entity, "offset", -1))
-                    length = int(getattr(entity, "length", 0))
-                    if offset < 0 or length <= 0:
-                        continue
-                    command_text = source_text[offset:offset + length]
-                    at_index = command_text.find("@")
+                    continue
+                if not expected:
+                    continue
+                offset = int(getattr(entity, "offset", -1))
+                length = int(getattr(entity, "length", 0))
+                if offset < 0 or length <= 0:
+                    continue
+                span = source_text[offset:offset + length]
+                if entity_type == "mention":
+                    if span.strip().lower() == expected:
+                        return True
+                elif entity_type == "bot_command":
+                    at_index = span.find("@")
                     if at_index < 0:
                         continue
-                    if command_text[at_index:].strip().lower() == expected:
+                    if span[at_index:].strip().lower() == expected:
                         return True
         return False
 
@@ -3323,7 +3343,7 @@ class TelegramAdapter(BasePlatformAdapter):
             chat_id_str = str(getattr(getattr(message, "chat", None), "id", ""))
             if chat_id_str not in allowed:
                 return False
-        thread_id = getattr(message, "message_thread_id", None)
+        thread_id = self._effective_message_thread_id(message)
         if thread_id is not None:
             try:
                 if int(thread_id) in self._telegram_ignored_threads():
@@ -3981,10 +4001,7 @@ class TelegramAdapter(BasePlatformAdapter):
             chat_type = "channel"
 
         # Resolve DM topic name and skill binding
-        thread_id_raw = message.message_thread_id
-        thread_id_str = str(thread_id_raw) if thread_id_raw is not None else None
-        if chat_type == "group" and thread_id_str is None and getattr(chat, "is_forum", False):
-            thread_id_str = self._GENERAL_TOPIC_THREAD_ID
+        thread_id_str = self._effective_message_thread_id(message)
         chat_topic = None
         topic_skill = None
 
