@@ -11,7 +11,20 @@
   <a href="https://nousresearch.com"><img src="https://img.shields.io/badge/Built%20by-Nous%20Research-blueviolet?style=for-the-badge" alt="Built by Nous Research"></a>
 </p>
 
-**The self-improving AI agent built by [Nous Research](https://nousresearch.com).** It's the only agent with a built-in learning loop — it creates skills from experience, improves them during use, nudges itself to persist knowledge, searches its own past conversations, and builds a deepening model of who you are across sessions. Run it on a $5 VPS, a GPU cluster, or serverless infrastructure that costs nearly nothing when idle. It's not tied to your laptop — talk to it from Telegram while it works on a cloud VM.
+> **🔧 Fork by [gzsiang](https://github.com/gzsiang/hermes-agent)** — 基于 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的自定义 fork
+
+**这个 fork 包含的功能：**
+
+| 功能 | PR | 说明 |
+|------|---|------|
+| 🔒 熔断机制 | [#16749](https://github.com/NousResearch/hermes-agent/pull/16749) | 检测工具循环调用，防止死循环。辅助模型判断是否进入无限重试 |
+| 🌐 CLI 中文本地化 | [#15282](https://github.com/NousResearch/hermes-agent/pull/15282) | 完整的中文界面支持，包括命令提示、状态信息、错误消息 |
+| 🔍 消息嵌入语义搜索 | [#18059](https://github.com/NousResearch/hermes-agent/pull/18059) | 可选的消息嵌入功能，支持语义级会话搜索 |
+| 💾 紧急上下文压缩 | [#18607](https://github.com/NousResearch/hermes-agent/pull/18607) | max_iterations 耗尽前自动压缩上下文，避免对话中断 |
+
+---
+
+**The self-improving AI agent** built by [Nous Research](https://nousresearch.com).** It's the only agent with a built-in learning loop — it creates skills from experience, improves them during use, nudges itself to persist knowledge, searches its own past conversations, and builds a deepening model of who you are across sessions. Run it on a $5 VPS, a GPU cluster, or serverless infrastructure that costs nearly nothing when idle. It's not tied to your laptop — talk to it from Telegram while it works on a cloud VM.
 
 Use any model you want — [Nous Portal](https://portal.nousresearch.com), [OpenRouter](https://openrouter.ai) (200+ models), [NVIDIA NIM](https://build.nvidia.com) (Nemotron), [Xiaomi MiMo](https://platform.xiaomimimo.com), [z.ai/GLM](https://z.ai), [Kimi/Moonshot](https://platform.moonshot.ai), [MiniMax](https://www.minimax.io), [Hugging Face](https://huggingface.co), OpenAI, or your own endpoint. Switch with `hermes model` — no code changes, no lock-in.
 
