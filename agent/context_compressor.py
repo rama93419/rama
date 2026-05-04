@@ -744,9 +744,15 @@ class ContextCompressor(ContextEngine):
                             fn = tc.get("function", {})
                             name = fn.get("name", "?")
                             args = redact_sensitive_text(fn.get("arguments", ""))
-                            # Truncate long arguments but keep enough for context
-                            if len(args) > self._TOOL_ARGS_MAX:
-                                args = args[:self._TOOL_ARGS_HEAD] + "..."
+                            # Truncate long arguments but keep enough for context.
+                            # Skip tools with intentionally large string args (patch, write_file,
+                            # delegate_task, execute_code) — truncating breaks their JSON structure.
+                            args_bytes = len(args.encode("utf-8"))
+                            if args_bytes > self._TOOL_ARGS_MAX_BYTES and name not in (
+                                "patch", "write_file", "delegate_task", "execute_code"
+                            ):
+                                head_bytes = int(self._TOOL_ARGS_MAX_BYTES * self._TOOL_ARGS_HEAD_RATIO)
+                                args = args.encode("utf-8")[:head_bytes].decode("utf-8", errors="replace") + "..."
                             tc_parts.append(f"  {name}({args})")
                         else:
                             fn = getattr(tc, "function", None)
