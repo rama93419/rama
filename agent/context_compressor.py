@@ -1065,16 +1065,26 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             return None
 
     @staticmethod
-    def _strip_summary_prefix(summary: str) -> str:
-        """Return summary body without the current or legacy handoff prefix."""
-        text = (summary or "").strip()
-        for prefix in (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX):
-            if text.startswith(prefix):
-                return text[len(prefix):].lstrip()
+    def format_summary_output(raw: str) -> str:
+        """Extract structured <summary> content from LLM output, stripping <analysis>.
+
+        Uses <analysis>/<summary> XML tags as anchors. The <analysis> block is
+        a drafting scratchpad — discard it. Extract <summary> block content as
+        the authoritative summary.  Falls back to the raw output if either tag
+        is missing so format drift never silently loses content.
+        """
+        text = (raw or "").strip()
+        # Strip <analysis>...</analysis> — it does not belong in the context
+        text = re.sub(r"<analysis>[\s\S]*?</analysis>", "", text)
+        # Extract <summary>...</summary>
+        m = re.search(r"<summary>([\s\S]*?)</summary>", text)
+        if m:
+            return m.group(1).strip()
+        # Fallback: no structured tags — return the raw content (may be markdown)
         return text
 
-    @classmethod
-    def _with_summary_prefix(cls, summary: str) -> str:
+    @staticmethod
+    def _with_summary_prefix(summary: str) -> str:
         """Normalize summary text to the current compaction handoff format."""
         text = cls._strip_summary_prefix(summary)
         return f"{SUMMARY_PREFIX}\n{text}" if text else SUMMARY_PREFIX

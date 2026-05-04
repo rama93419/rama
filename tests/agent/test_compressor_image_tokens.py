@@ -110,6 +110,7 @@ class TestTokenBudgetWithImages:
         # Minimal compressor fixture — just enough to call _find_tail_cut_by_tokens
         cc = object.__new__(ContextCompressor)
         cc.tail_token_budget = 5000
+        cc.preserve_recent_messages = 3
 
         # Build 10 messages: 5 with images, 5 with short text. Without the
         # image-tokens fix, the compressor would think all 10 fit in 5K and
