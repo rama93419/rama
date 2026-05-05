@@ -5064,7 +5064,7 @@ class HermesCLI:
                             self._pending_title = None
                             title = sanitized
                         except ValueError as e:
-                            _cprint(f"  {e} {format_zh(" — session started untitled.")}")
+                            _cprint(f"  {e} {format_zh(' — session started untitled.')}")
                             title = None
                         except Exception:
                             title = None
