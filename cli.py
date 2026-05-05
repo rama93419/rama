@@ -3541,8 +3541,8 @@ class HermesCLI:
         if self._resumed and self._session_db and not self.conversation_history:
             session_meta = self._session_db.get_session(self.session_id)
             if not session_meta:
-                _cprint(f"\033[1;31mSession not found: {self.session_id}{_RST}")
-                _cprint(f"{_DIM}Use a session ID from a previous CLI run (hermes sessions list).{_RST}")
+                _cprint(f"\033[1;31m{format_zh("Session not found: ")}{str(self.session_id)}{_RST}")
+                _cprint(format_zh(f"{_DIM}Use a session ID from a previous CLI run (hermes sessions list).{_RST}"))
                 return False
             # If the requested session is the (empty) head of a compression
             # chain, walk to the descendant that actually holds the messages.
@@ -3665,11 +3665,11 @@ class HermesCLI:
                     self.agent._ensure_db_session()
                     if self.agent._session_db_created:
                         self._session_db.set_session_title(self.session_id, self._pending_title)
-                        _cprint(f"  Session title applied: {self._pending_title}")
+                        _cprint(format_zh(f"  Session title applied: ") + str(self._pending_title))
                         self._pending_title = None
                     # else: row creation failed transiently — keep _pending_title for retry
                 except (ValueError, Exception) as e:
-                    _cprint(f"  Could not apply pending title: {e}")
+                    _cprint(format_zh(f"  Could not apply pending title: ") + str(e))
                     # Keep _pending_title so it can be retried after row creation succeeds
             return True
         except Exception as e:
@@ -3776,7 +3776,7 @@ class HermesCLI:
         session_meta = self._session_db.get_session(self.session_id)
         if not session_meta:
             self._console_print(
-                f"[bold red]Session not found: {self.session_id}[/]"
+                f"[bold red]{format_zh("Session not found: ")}{str(self.session_id)}[/]"
             )
             self._console_print(
                 "[dim]Use a session ID from a previous CLI run "
@@ -4326,14 +4326,14 @@ class HermesCLI:
 
         assistant = [m for m in self.conversation_history if m.get("role") == "assistant"]
         if not assistant:
-            _cprint("  Nothing to copy yet.")
+            _cprint(format_zh("  Nothing to copy yet."))
             return
 
         if arg:
             try:
                 idx = int(arg) - 1
             except ValueError:
-                _cprint("  Usage: /copy [number]")
+                _cprint(format_zh("  Usage: /copy [number]"))
                 return
             if idx < 0 or idx >= len(assistant):
                 _cprint(f"  Invalid response number. Use 1-{len(assistant)}.")
@@ -4343,12 +4343,12 @@ class HermesCLI:
             while idx >= 0 and not _assistant_copy_text(assistant[idx].get("content")):
                 idx -= 1
             if idx < 0:
-                _cprint("  Nothing to copy in assistant responses yet.")
+                _cprint(format_zh("  Nothing to copy in assistant responses yet."))
                 return
 
         text = _assistant_copy_text(assistant[idx].get("content"))
         if not text:
-            _cprint("  Nothing to copy in that assistant response.")
+            _cprint(format_zh("  Nothing to copy in that assistant response."))
             return
 
         try:
@@ -4548,7 +4548,7 @@ class HermesCLI:
         lines = [
             "Hermes CLI Status",
             "",
-            f"Session ID: {self.session_id}",
+            format_zh(f"Session ID: {self.session_id}"),
             f"Path: {display_hermes_home()}",
         ]
         if title:
@@ -4734,7 +4734,7 @@ class HermesCLI:
         from hermes_cli.config import load_config
         self.enabled_toolsets = _get_platform_tools(load_config(), "cli")
         self.new_session()
-        _cprint(f"{_DIM}Session reset. New tool configuration is active.{_RST}")
+        _cprint(format_zh(f"{_DIM}Session reset. New tool configuration is active.{_RST}"))
 
     def show_toolsets(self):
         """Display available toolsets with kawaii ASCII art."""
@@ -5016,7 +5016,7 @@ class HermesCLI:
                     try:
                         sanitized = SessionDB.sanitize_title(title)
                     except ValueError as e:
-                        _cprint(f"  Title rejected: {e}")
+                        _cprint(format_zh(f"  Title rejected: ") + str(e))
                         sanitized = None
                         title = None
                     if sanitized:
@@ -5025,13 +5025,13 @@ class HermesCLI:
                             self._pending_title = None
                             title = sanitized
                         except ValueError as e:
-                            _cprint(f"  {e} — session started untitled.")
+                            _cprint(f"  {e} {format_zh(" — session started untitled.")}")
                             title = None
                         except Exception:
                             title = None
                     elif title is not None:
                         # sanitize_title returned empty (whitespace-only / unprintable)
-                        _cprint("  Title is empty after cleanup — session started untitled.")
+                        _cprint("  Title is empty after cleanup" + format_zh(" — session started untitled."))
                         title = None
             # Notify memory providers that session_id rotated to a fresh
             # conversation. reset=True signals providers to flush accumulated
@@ -5063,14 +5063,14 @@ class HermesCLI:
         target = parts[1].strip() if len(parts) > 1 else ""
 
         if not target:
-            _cprint("  Usage: /resume <session_id_or_title>")
+            _cprint(format_zh("  Usage: /resume <session_id_or_title>"))
             if self._show_recent_sessions(reason="resume"):
                 return
-            _cprint("  Tip:   Use /history or `hermes sessions list` to find sessions.")
+            _cprint(format_zh("  Tip:   Use /history or `hermes sessions list` to find sessions."))
             return
 
         if not self._session_db:
-            _cprint("  Session database not available.")
+            _cprint(format_zh("  Session database not available."))
             return
 
         # Resolve title or ID
@@ -5080,8 +5080,8 @@ class HermesCLI:
 
         session_meta = self._session_db.get_session(target_id)
         if not session_meta:
-            _cprint(f"  Session not found: {target}")
-            _cprint("  Use /history or `hermes sessions list` to see available sessions.")
+            _cprint(format_zh(f"  Session not found: ") + str(target))
+            _cprint(format_zh("  Use /history or `hermes sessions list` to see available sessions."))
             return
 
         # If the target is the empty head of a compression chain, redirect to
@@ -5101,7 +5101,7 @@ class HermesCLI:
                 session_meta = resolved_meta
 
         if target_id == self.session_id:
-            _cprint("  Already on that session.")
+            _cprint(format_zh("  Already on that session."))
             return
 
         old_session_id = self.session_id
@@ -5167,7 +5167,7 @@ class HermesCLI:
                 f" {len(self.conversation_history)} total)"
             )
         else:
-            _cprint(f"  ↻ Resumed session {target_id}{title_part} — no messages, starting fresh.")
+            _cprint(format_zh(f"  ↻ Resumed session {target_id}{title_part} — no messages, starting fresh.", target_id=target_id, title_part=title_part))
 
     def _handle_branch_command(self, cmd_original: str) -> None:
         """Handle /branch [name] — fork the current session into a new independent copy.
@@ -5177,11 +5177,11 @@ class HermesCLI:
         Inspired by Claude Code's /branch command.
         """
         if not self.conversation_history:
-            _cprint("  No conversation to branch — send a message first.")
+            _cprint(format_zh("  No conversation to branch — send a message first."))
             return
 
         if not self._session_db:
-            _cprint("  Session database not available.")
+            _cprint(format_zh("  Session database not available."))
             return
 
         parts = cmd_original.split(None, 1)
@@ -5226,7 +5226,7 @@ class HermesCLI:
                 parent_session_id=parent_session_id,
             )
         except Exception as e:
-            _cprint(f"  Failed to create branch session: {e}")
+            _cprint(format_zh(f"  Failed to create branch session: ") + str(e))
             return
 
         # Copy conversation history to the new session
@@ -5299,8 +5299,8 @@ class HermesCLI:
             f"  ⑂ Branched session \"{branch_title}\""
             f" ({msg_count} user message{'s' if msg_count != 1 else ''})"
         )
-        _cprint(f"  Original session: {parent_session_id}")
-        _cprint(f"  Branch session:   {new_session_id}")
+        _cprint(format_zh(f"  Original session: ") + str(parent_session_id))
+        _cprint(format_zh(f"  Branch session:   ") + str(new_session_id))
 
     def save_conversation(self):
         """Save the current conversation to a JSON snapshot under ~/.hermes/sessions/saved/.
@@ -5528,7 +5528,7 @@ class HermesCLI:
                     api_mode=result.api_mode,
                 )
             except Exception as exc:
-                _cprint(f"  ⚠ Agent swap failed ({exc}); change applied to next session.")
+                _cprint(format_zh(f"  ⚠ Agent swap failed ({exc}); change applied to next session.", exc=exc))
 
         self._pending_model_switch_note = (
             f"[Note: model was just switched from {old_model} to {result.new_model} "
@@ -5570,16 +5570,16 @@ class HermesCLI:
             or result.api_mode == "anthropic_messages"
         )
         if cache_enabled:
-            _cprint("    Prompt caching: enabled")
+            _cprint(format_zh("    Prompt caching: enabled"))
         if result.warning_message:
             _cprint(f"    ⚠ {result.warning_message}")
         if persist_global:
             save_config_value("model.default", result.new_model)
             if result.provider_changed:
                 save_config_value("model.provider", result.target_provider)
-            _cprint("    Saved to config.yaml (--global)")
+            _cprint(format_zh("    Saved to config.yaml (--global)"))
         else:
-            _cprint("    (session only — add --global to persist)")
+            _cprint(format_zh("    (session only — add --global to persist)"))
 
     def _handle_model_picker_selection(self, persist_global: bool = False) -> None:
         state = self._model_picker_state
@@ -5693,10 +5693,10 @@ class HermesCLI:
                 providers = []
 
             if not providers:
-                _cprint("  No authenticated providers found.")
+                _cprint(format_zh("  No authenticated providers found."))
                 _cprint("")
-                _cprint("  /model <name>                        switch model")
-                _cprint("  /model --provider <slug>             switch provider")
+                _cprint(format_zh("  /model <name>                        switch model"))
+                _cprint(format_zh("  /model --provider <slug>             switch provider"))
                 return
 
             self._open_model_picker(
@@ -5752,7 +5752,7 @@ class HermesCLI:
                     api_mode=result.api_mode,
                 )
             except Exception as exc:
-                _cprint(f"  ⚠ Agent swap failed ({exc}); change applied to next session.")
+                _cprint(format_zh(f"  ⚠ Agent swap failed ({exc}); change applied to next session.", exc=exc))
 
         # Store a note to prepend to the next user message so the model
         # knows a switch occurred (avoids injecting system messages mid-history
@@ -5796,7 +5796,7 @@ class HermesCLI:
             or result.api_mode == "anthropic_messages"
         )
         if cache_enabled:
-            _cprint("    Prompt caching: enabled")
+            _cprint(format_zh("    Prompt caching: enabled"))
 
         # Warning from validation
         if result.warning_message:
@@ -5807,9 +5807,9 @@ class HermesCLI:
             save_config_value("model.default", result.new_model)
             if result.provider_changed:
                 save_config_value("model.provider", result.target_provider)
-            _cprint("    Saved to config.yaml (--global)")
+            _cprint(format_zh("    Saved to config.yaml (--global)"))
         else:
-            _cprint("    (session only — add --global to persist)")
+            _cprint(format_zh("    (session only — add --global to persist)"))
 
     def _should_handle_model_command_inline(self, text: str, has_images: bool = False) -> bool:
         """Return True when /model should be handled immediately on the UI thread."""
@@ -5929,7 +5929,7 @@ class HermesCLI:
                 if save_config_value("agent.system_prompt", ""):
                     print("(^_^)b Personality cleared (saved to config)")
                 else:
-                    print("(^_^) Personality cleared (session only)")
+                    print("(^_^) Personality cleared" + format_zh("(session only)"))
                 print("  No personality overlay — using base agent behavior.")
             elif personality_name in self.personalities:
                 self.system_prompt = self._resolve_personality_prompt(self.personalities[personality_name])
@@ -5937,7 +5937,7 @@ class HermesCLI:
                 if save_config_value("agent.system_prompt", self.system_prompt):
                     print(f"(^_^)b Personality set to '{personality_name}' (saved to config)")
                 else:
-                    print(f"(^_^) Personality set to '{personality_name}' (session only)")
+                    print(f"(^_^) Personality set to '{personality_name}' {format_zh("(session only)")}")
                 print(f"  \"{self.system_prompt[:60]}{'...' if len(self.system_prompt) > 60 else ''}\"")
             else:
                 print(f"(._.) Unknown personality: {personality_name}")
@@ -6386,7 +6386,7 @@ class HermesCLI:
                         session_id=self.session_id,
                         context_length=ctx_len,
                     )
-                _cprint("  ✨ (◕‿◕)✨ Fresh start! Screen cleared and conversation reset.\n")
+                _cprint(format_zh("  ✨ (◕‿◕)✨ Fresh start! Screen cleared and conversation reset.\n"))
                 # Show a random tip on new session
                 try:
                     from hermes_cli.tips import get_random_tip
@@ -6430,14 +6430,14 @@ class HermesCLI:
                             _cprint(f"  {e}")
                             new_title = None
                         if not new_title:
-                            _cprint("  Title is empty after cleanup. Please use printable characters.")
+                            _cprint(format_zh("  Title is empty after cleanup. Please use printable characters."))
                         elif self._session_db.get_session(self.session_id):
                             # Session exists in DB — set title directly
                             try:
                                 if self._session_db.set_session_title(self.session_id, new_title):
-                                    _cprint(f"  Session title set: {new_title}")
+                                    _cprint(format_zh(f"  Session title set: ") + str(new_title))
                                 else:
-                                    _cprint("  Session not found in database.")
+                                    _cprint(format_zh("  Session not found in database."))
                             except ValueError as e:
                                 _cprint(f"  {e}")
                         else:
@@ -6445,27 +6445,27 @@ class HermesCLI:
                             # Check uniqueness proactively with the sanitized title
                             existing = self._session_db.get_session_by_title(new_title)
                             if existing:
-                                _cprint(f"  Title '{new_title}' is already in use by session {existing['id']}")
+                                _cprint(f"  Title '{new_title}' {format_zh(" is already in use by session ")}{str(existing['id'])}")
                             else:
                                 self._pending_title = new_title
-                                _cprint(f"  Session title queued: {new_title} (will be saved on first message)")
+                                _cprint(format_zh(f"  Session title queued: {new_title} (will be saved on first message)"))
                     else:
-                        _cprint("  Session database not available.")
+                        _cprint(format_zh("  Session database not available."))
                 else:
-                    _cprint("  Usage: /title <your session title>")
+                    _cprint(format_zh("  Usage: /title <your session title>"))
             else:
                 # Show current title and session ID if no argument given
                 if self._session_db:
-                    _cprint(f"  Session ID: {self.session_id}")
+                    _cprint(format_zh(f"  Session ID: ") + str(self.session_id))
                     session = self._session_db.get_session(self.session_id)
                     if session and session.get("title"):
-                        _cprint(f"  Title: {session['title']}")
+                        _cprint(format_zh(f"  Title: {session['title']}"))
                     elif self._pending_title:
-                        _cprint(f"  Title (pending): {self._pending_title}")
+                        _cprint(format_zh(f"  Title (pending): ") + str(self._pending_title))
                     else:
-                        _cprint("  No title set. Usage: /title <your session title>")
+                        _cprint("  No title set. " + format_zh("Usage: /title <your session title>"))
                 else:
-                    _cprint("  Session database not available.")
+                    _cprint(format_zh("  Session database not available."))
         elif canonical == "new":
             parts = cmd_original.split(maxsplit=1)
             title = parts[1].strip() if len(parts) > 1 else None
@@ -6583,7 +6583,7 @@ class HermesCLI:
             parts = cmd_original.split(None, 1)
             payload = parts[1].strip() if len(parts) > 1 else ""
             if not payload:
-                _cprint("  Usage: /queue <prompt>")
+                _cprint(format_zh("  Usage: /queue <prompt>"))
             else:
                 self._pending_input.put(payload)
                 if self._agent_running:
@@ -6599,7 +6599,7 @@ class HermesCLI:
             parts = cmd_original.split(None, 1)
             payload = parts[1].strip() if len(parts) > 1 else ""
             if not payload:
-                _cprint("  Usage: /steer <prompt>")
+                _cprint(format_zh("  Usage: /steer <prompt>"))
             elif self._agent_running and self.agent is not None and hasattr(self.agent, "steer"):
                 try:
                     accepted = self.agent.steer(payload)
@@ -6609,7 +6609,7 @@ class HermesCLI:
                     if accepted:
                         _cprint(f"  ⏩ Steer queued — arrives after the next tool call: {payload[:80]}{'...' if len(payload) > 80 else ''}")
                     else:
-                        _cprint("  Steer rejected (empty payload).")
+                        _cprint(format_zh("  Steer rejected (empty payload)."))
             else:
                 # No active run — treat as a normal next-turn message.
                 self._pending_input.put(payload)
@@ -6741,9 +6741,9 @@ class HermesCLI:
         """
         parts = cmd.strip().split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
-            _cprint("  Usage: /background <prompt>")
-            _cprint("  Example: /background Summarize the top HN stories today")
-            _cprint("  The task runs in a separate session and results display here when done.")
+            _cprint(format_zh("  Usage: /background <prompt>"))
+            _cprint(format_zh("  Example: /background Summarize the top HN stories today"))
+            _cprint(format_zh("  The task runs in a separate session and results display here when done."))
             return
 
         prompt = parts[1].strip()
@@ -6753,12 +6753,12 @@ class HermesCLI:
 
         # Make sure we have valid credentials
         if not self._ensure_runtime_credentials():
-            _cprint("  (>_<) Cannot start background task: no valid credentials.")
+            _cprint(format_zh("  (>_<) Cannot start background task: no valid credentials."))
             return
 
         _cprint(f"  🔄 Background task #{task_num} started: \"{prompt[:60]}{'...' if len(prompt) > 60 else ''}\"")
         _cprint(f"  Task ID: {task_id}")
-        _cprint("  You can continue chatting — results will appear when done.\n")
+        _cprint(format_zh("  You can continue chatting — results will appear when done.\n"))
 
         turn_route = self._resolve_turn_agent_config(prompt)
 
@@ -6851,7 +6851,7 @@ class HermesCLI:
                         padding=(1, 4),
                     ))
                 else:
-                    _cprint("  (No response generated)")
+                    _cprint(format_zh("  (No response generated)"))
 
                 # Play bell if enabled
                 if self.bell_on_complete:
@@ -7139,7 +7139,7 @@ class HermesCLI:
 
         mgr = self._get_goal_manager()
         if mgr is None:
-            _cprint(f"  {_DIM}Goals unavailable (no active session).{_RST}")
+            _cprint(format_zh(f"  {_DIM}Goals unavailable (no active session).{_RST}"))
             return
 
         lower = arg.lower()
@@ -7160,9 +7160,9 @@ class HermesCLI:
         if lower == "resume":
             state = mgr.resume()
             if state is None:
-                _cprint(f"  {_DIM}No goal to resume.{_RST}")
+                _cprint(format_zh(f"  {_DIM}No goal to resume.{_RST}"))
             else:
-                _cprint(f"  ▶ Goal resumed: {state.goal}")
+                _cprint(format_zh(f"  ▶ Goal resumed: ") + str(state.goal))
                 _cprint(
                     f"  {_DIM}Send any message (or press Enter on an empty prompt "
                     f"is a no-op; type 'continue' to kick it off).{_RST}"
@@ -7173,7 +7173,7 @@ class HermesCLI:
             had = mgr.has_goal()
             mgr.clear()
             if had:
-                _cprint("  ✓ Goal cleared.")
+                _cprint(format_zh("  ✓ Goal cleared."))
             else:
                 _cprint(f"  {_DIM}No active goal.{_RST}")
             return
@@ -7337,7 +7337,7 @@ class HermesCLI:
         elif arg == "":
             new_state = not current
         else:
-            _cprint("  Usage: /footer [on|off|status]")
+            _cprint(format_zh("  Usage: /footer [on|off|status]"))
             return
 
         if save_config_value("display.runtime_footer.enabled", new_state):
@@ -7347,7 +7347,7 @@ class HermesCLI:
             )
             _cprint(f"  Runtime footer: {state}")
         else:
-            _cprint("  Failed to save runtime_footer setting to config.yaml")
+            _cprint(format_zh("  Failed to save runtime_footer setting to config.yaml"))
 
     def _toggle_verbose(self):
         """Cycle tool progress mode: off → new → all → verbose → off."""
@@ -7455,7 +7455,7 @@ class HermesCLI:
         if save_config_value("agent.reasoning_effort", arg):
             _cprint(f"  {_ACCENT}✓ Reasoning effort set to '{arg}' (saved to config){_RST}")
         else:
-            _cprint(f"  {_ACCENT}✓ Reasoning effort set to '{arg}' (session only){_RST}")
+            _cprint(f"  {_ACCENT}✓ Reasoning effort set to '{arg}' {format_zh("(session only)")} {_RST}")
 
     def _handle_busy_command(self, cmd: str):
         """Handle /busy — control what Enter does while Hermes is working.
@@ -7497,12 +7497,12 @@ class HermesCLI:
             _cprint(f"  {_ACCENT}✓ Busy input mode set to '{arg}' (saved to config){_RST}")
             _cprint(f"  {_DIM}{behavior}{_RST}")
         else:
-            _cprint(f"  {_ACCENT}✓ Busy input mode set to '{arg}' (session only){_RST}")
+            _cprint(f"  {_ACCENT}✓ Busy input mode set to '{arg}' {format_zh("(session only)")} {_RST}")
 
     def _handle_fast_command(self, cmd: str):
         """Handle /fast — toggle fast mode (OpenAI Priority Processing / Anthropic Fast Mode)."""
         if not self._fast_command_available():
-            _cprint("  (._.) /fast is only available for models that support fast mode (OpenAI Priority Processing or Anthropic Fast Mode).")
+            _cprint(format_zh("  (._.) /fast is only available for models that support fast mode (OpenAI Priority Processing or Anthropic Fast Mode)."))
             return
 
         # Determine the branding for the current model
@@ -7540,7 +7540,7 @@ class HermesCLI:
         if save_config_value("agent.service_tier", saved_value):
             _cprint(f"  {_ACCENT}✓ {feature_name} set to {label} (saved to config){_RST}")
         else:
-            _cprint(f"  {_ACCENT}✓ {feature_name} set to {label} (session only){_RST}")
+            _cprint(f"  {_ACCENT}✓ {feature_name} set to {label} {format_zh("(session only)")} {_RST}")
 
     def _on_reasoning(self, reasoning_text: str):
         """Callback for intermediate reasoning display during tool-call loops."""
@@ -8097,7 +8097,7 @@ class HermesCLI:
 
         from agent.display import get_tool_emoji
         emoji = get_tool_emoji(tool_name, default="⚡")
-        _cprint(f"  ┊ {emoji} preparing {tool_name}…")
+        _cprint(f"  ┊ {emoji} {format_zh('preparing')} {tool_name}…")
 
     # ====================================================================
     # Tool progress callback (audio cues for voice mode)
@@ -8514,7 +8514,7 @@ class HermesCLI:
                 self._enable_voice_mode()
         else:
             _cprint(f"Unknown voice subcommand: {subcommand}")
-            _cprint("Usage: /voice [on|off|tts|status]")
+            _cprint(format_zh("Usage: /voice [on|off|tts|status]"))
 
     def _voice_beeps_enabled(self) -> bool:
         """Return whether CLI voice mode should play record start/stop beeps."""
@@ -8750,7 +8750,7 @@ class HermesCLI:
                 self._restore_modal_input_snapshot()
                 self._invalidate()
                 if result:
-                    _cprint(f"\n{_DIM}  ✓ Password received (cached for session){_RST}")
+                    _cprint(format_zh(f"\n{_DIM}  ✓ Password received (cached for session){_RST}"))
                 else:
                     _cprint(f"\n{_DIM}  ⏭ Skipped{_RST}")
                 return result
