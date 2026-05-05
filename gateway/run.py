@@ -6300,18 +6300,14 @@ class GatewayRunner:
                     if source.platform == Platform.SLACK
                     else "/sethome"
                 )
-                _home_msg = format_zh(
-                    "📬 No home channel is set for {name}. "
-                    "A home channel is where Hermes delivers cron job results "
-                    "and cross-platform messages.
-
-"
-                    "Type {cmd} to make this chat your home channel, "
-                    "or ignore to skip.",
-                    name=platform_name.title(),
-                    cmd=sethome_cmd
+                notice = (
+                    f"📬 No home channel is set for {platform_name.title()}. "
+                    f"A home channel is where Hermes delivers cron job results "
+                    f"and cross-platform messages.\n\n"
+                    f"Type {sethome_cmd} to make this chat your home channel, "
+                    f"or ignore to skip."
                 )
-                await self._deliver_platform_notice(source, _home_msg)
+                await self._deliver_platform_notice(source, notice)
         
         # -----------------------------------------------------------------
         # Voice channel awareness — inject current voice channel state
