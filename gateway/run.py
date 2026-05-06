@@ -6359,9 +6359,7 @@ class GatewayRunner:
                 _home_msg = format_zh(
                     "📬 No home channel is set for {name}. "
                     "A home channel is where Hermes delivers cron job results "
-                    "and cross-platform messages.
-
-"
+                    "and cross-platform messages.\n"
                     "Type {cmd} to make this chat your home channel, "
                     "or ignore to skip.",
                     name=platform_name.title(),
