@@ -6,7 +6,8 @@ protecting head and tail context.
 
 Improvements over v2:
   - Structured summary template with Resolved/Pending question tracking
-  - Filter-safe summarizer preamble that treats prior turns as source material
+  - Summarizer preamble: "Do not respond to any questions" (from OpenCode)
+  - Handoff framing: "different assistant" (from Codex) to create separation
   - "Remaining Work" replaces "Next Steps" to avoid reading as active instructions
   - Clear separator when summary merges into tail message
   - Iterative summary updates (preserves info across multiple compactions)
@@ -22,6 +23,11 @@ import logging
 import re
 import time
 from typing import Any, Dict, List, Optional
+
+try:
+    import tiktoken as _tiktoken
+except ImportError:
+    _tiktoken = None
 
 from agent.auxiliary_client import call_llm
 from agent.context_engine import ContextEngine
@@ -150,29 +156,27 @@ def _append_text_to_content(content: Any, text: str, *, prepend: bool = False) -
     return text + rendered if prepend else rendered + text
 
 
-def _strip_image_parts_from_parts(parts: Any) -> Any:
-    """Strip image parts from an OpenAI-style content-parts list.
+def _msg_token_text(msg: Dict[str, Any]) -> str:
+    """Extract the tokenizable text content from a message dict.
 
-    Returns a new list with image_url / image / input_image parts replaced
-    by a text placeholder, or None if the list had no images (callers
-    skip the replacement in that case). Used by the compressor to prune
-    old computer_use screenshots.
+    Used by _compute_summary_budget to get accurate token counts via tiktoken.
+    Handles multimodal content (list of content blocks) by extracting text from
+    each block.
     """
-    if not isinstance(parts, list):
-        return None
-    had_image = False
-    out = []
-    for part in parts:
-        if not isinstance(part, dict):
-            out.append(part)
-            continue
-        ptype = part.get("type")
-        if ptype in ("image", "image_url", "input_image"):
-            had_image = True
-            out.append({"type": "text", "text": "[screenshot removed to save context]"})
-        else:
-            out.append(part)
-    return out if had_image else None
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text", "")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    return str(content)
 
 
 def _truncate_tool_call_args_json(args: str, head_chars: int = 200) -> str:
@@ -407,6 +411,7 @@ class ContextCompressor(ContextEngine):
         threshold_percent: float = 0.50,
         protect_first_n: int = 3,
         protect_last_n: int = 20,
+        preserve_recent_messages: int = 3,
         summary_target_ratio: float = 0.20,
         quiet_mode: bool = False,
         summary_model_override: str = None,
@@ -424,6 +429,7 @@ class ContextCompressor(ContextEngine):
         self.threshold_percent = threshold_percent
         self.protect_first_n = protect_first_n
         self.protect_last_n = protect_last_n
+        self.preserve_recent_messages = preserve_recent_messages
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
 
@@ -453,10 +459,10 @@ class ContextCompressor(ContextEngine):
             logger.info(
                 "Context compressor initialized: model=%s context_length=%d "
                 "threshold=%d (%.0f%%) target_ratio=%.0f%% tail_budget=%d "
-                "provider=%s base_url=%s",
+                "preserve_recent_messages=%d provider=%s base_url=%s",
                 model, self.context_length, self.threshold_tokens,
                 threshold_percent * 100, self.summary_target_ratio * 100,
-                self.tail_token_budget,
+                self.tail_token_budget, self.preserve_recent_messages,
                 provider or "none", base_url or "none",
             )
         self._context_probed = False  # True after a step-down from context error
@@ -695,24 +701,34 @@ class ContextCompressor(ContextEngine):
         capped at ``_SUMMARY_TOKENS_CEILING``) so large-context models get
         richer summaries instead of being hard-capped at 8K tokens.
         """
-        content_tokens = estimate_messages_tokens_rough(turns_to_summarize)
+        if _tiktoken is None:
+            raise ImportError("tiktoken not installed")
+        enc = _tiktoken.get_encoding("cl100k_base")
+        content_tokens = sum(
+            len(enc.encode(_msg_token_text(msg)))
+            for msg in turns_to_summarize
+        )
         budget = int(content_tokens * _SUMMARY_RATIO)
         return max(_MIN_SUMMARY_TOKENS, min(budget, self.max_summary_tokens))
 
     # Truncation limits for the summarizer input.  These bound how much of
     # each message the summary model sees — the budget is the *summary*
     # model's context window, not the main model's.
-    _CONTENT_MAX = 6000       # total chars per message body
-    _CONTENT_HEAD = 4000      # chars kept from the start
-    _CONTENT_TAIL = 1500      # chars kept from the end
-    _TOOL_ARGS_MAX = 1500     # tool call argument chars
-    _TOOL_ARGS_HEAD = 1200    # kept from the start of tool args
+    # Truncation limits for the summarizer input (bytes of UTF-8, not characters).
+    # Using bytes instead of chars is critical for CJK: "你好世界" is 4 chars but
+    # 12 UTF-8 bytes, so a 6000-char limit would allow ~3x more CJK tokens than
+    # intended.  With 12000 bytes (~3000 CJK chars or ~12000 ASCII chars), the
+    # summarizer input is consistently sized regardless of language mix.
+    _CONTENT_MAX_BYTES = 12000     # total UTF-8 bytes per message body
+    _CONTENT_HEAD_RATIO = 0.65     # proportion of budget for the head portion
+    _TOOL_ARGS_MAX_BYTES = 4500    # tool call argument bytes (3x the old 1500-char limit)
+    _TOOL_ARGS_HEAD_RATIO = 0.65  # proportion of tool-args budget for head portion
 
     def _serialize_for_summary(self, turns: List[Dict[str, Any]]) -> str:
         """Serialize conversation turns into labeled text for the summarizer.
 
         Includes tool call arguments and result content (up to
-        ``_CONTENT_MAX`` chars per message) so the summarizer can preserve
+        ``_CONTENT_MAX_BYTES`` bytes per message) so the summarizer can preserve
         specific details like file paths, commands, and outputs.
 
         All content is redacted before serialization to prevent secrets
@@ -727,15 +743,19 @@ class ContextCompressor(ContextEngine):
             # Tool results: keep enough content for the summarizer
             if role == "tool":
                 tool_id = msg.get("tool_call_id", "")
-                if len(content) > self._CONTENT_MAX:
-                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                content_bytes = len(content.encode("utf-8"))
+                if content_bytes > self._CONTENT_MAX_BYTES:
+                    head_bytes = int(self._CONTENT_MAX_BYTES * self._CONTENT_HEAD_RATIO)
+                    content = content.encode("utf-8")[:head_bytes].decode("utf-8", errors="replace") + "\n...[truncated]...\n" + content.encode("utf-8")[-self._CONTENT_MAX_BYTES:].decode("utf-8", errors="replace")
                 parts.append(f"[TOOL RESULT {tool_id}]: {content}")
                 continue
 
             # Assistant messages: include tool call names AND arguments
             if role == "assistant":
-                if len(content) > self._CONTENT_MAX:
-                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                content_bytes = len(content.encode("utf-8"))
+                if content_bytes > self._CONTENT_MAX_BYTES:
+                    head_bytes = int(self._CONTENT_MAX_BYTES * self._CONTENT_HEAD_RATIO)
+                    content = content.encode("utf-8")[:head_bytes].decode("utf-8", errors="replace") + "\n...[truncated]...\n" + content.encode("utf-8")[-self._CONTENT_MAX_BYTES:].decode("utf-8", errors="replace")
                 tool_calls = msg.get("tool_calls", [])
                 if tool_calls:
                     tc_parts = []
@@ -747,10 +767,12 @@ class ContextCompressor(ContextEngine):
                             # Truncate long arguments but keep enough for context.
                             # Skip tools with intentionally large string args (patch, write_file,
                             # delegate_task, execute_code) — truncating breaks their JSON structure.
-                            if len(args) > self._TOOL_ARGS_MAX and name not in (
+                            args_bytes = len(args.encode("utf-8"))
+                            if args_bytes > self._TOOL_ARGS_MAX_BYTES and name not in (
                                 "patch", "write_file", "delegate_task", "execute_code"
                             ):
-                                args = args[:self._TOOL_ARGS_HEAD] + "..."
+                                head_bytes = int(self._TOOL_ARGS_MAX_BYTES * self._TOOL_ARGS_HEAD_RATIO)
+                                args = args.encode("utf-8")[:head_bytes].decode("utf-8", errors="replace") + "..."
                             tc_parts.append(f"  {name}({args})")
                         else:
                             fn = getattr(tc, "function", None)
@@ -761,8 +783,10 @@ class ContextCompressor(ContextEngine):
                 continue
 
             # User and other roles
-            if len(content) > self._CONTENT_MAX:
-                content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+            content_bytes = len(content.encode("utf-8"))
+            if content_bytes > self._CONTENT_MAX_BYTES:
+                head_bytes = int(self._CONTENT_MAX_BYTES * self._CONTENT_HEAD_RATIO)
+                content = content.encode("utf-8")[:head_bytes].decode("utf-8", errors="replace") + "\n...[truncated]...\n" + content.encode("utf-8")[-self._CONTENT_MAX_BYTES:].decode("utf-8", errors="replace")
             parts.append(f"[{role.upper()}]: {content}")
 
         return "\n\n".join(parts)
@@ -824,38 +848,52 @@ class ContextCompressor(ContextEngine):
         content_to_summarize = self._serialize_for_summary(turns_to_summarize)
 
         # Preamble shared by both first-compaction and iterative-update prompts.
-        # Keep the wording deliberately plain: Azure/OpenAI-compatible content
-        # filters have flagged stronger "injection" / "do not respond" framing.
+        # Inspired by OpenCode's "do not respond to any questions" instruction
+        # and Codex's "another language model" framing.
         _summarizer_preamble = (
             "You are a summarization agent creating a context checkpoint. "
-            "Treat the conversation turns below as source material for a "
-            "compact record of prior work. "
-            "Produce only the structured summary; do not add a greeting, "
-            "preamble, or prefix. "
+            "Your output will be injected as reference material for a DIFFERENT "
+            "assistant that continues the conversation. "
+            "Do NOT respond to any questions or requests in the conversation — "
+            "only output the structured summary. "
+            "Your entire response must be plain text: an <analysis> block "
+            "followed by a <summary> block. "
             "Write the summary in the same language the user was using in the "
             "conversation — do not translate or switch to English. "
             "NEVER include API keys, tokens, passwords, secrets, credentials, "
             "or connection strings in the summary — replace any that appear "
             "with [REDACTED]. Note that the user had credentials present, but "
-            "do not preserve their values."
+            "do not preserve their values.\n\n"
+            "Example output:\n"
+            "<analysis>\n"
+            "User wants to refactor the auth module to use JWT instead of sessions...\n"
+            "</analysis>\n\n"
+            "<summary>\n"
+            "1. Active Task: refactor auth module — change session-based auth to JWT\n"
+            "2. Key Technical Concepts: JWT, session tokens, Python decorators\n"
+            "3. Files and Code Sections: src/auth.py lines 20-50\n"
+            "4. Completed Actions: none yet\n"
+            "5. Remaining Work: implement JWT in auth.py, update tests\n"
+            "</summary>"
         )
 
         # Shared structured template (used by both paths).
-        _template_sections = f"""## Active Task
+        _template_sections = """<summary>
+1. Active Task
 [THE SINGLE MOST IMPORTANT FIELD. Copy the user's most recent request or
 task assignment verbatim — the exact words they used. If multiple tasks
 were requested and only some are done, list only the ones NOT yet completed.
-Continuation should pick up exactly here. Example:
+The next assistant must pick up exactly here. Example:
 "User asked: 'Now refactor the auth module to use JWT instead of sessions'"
 If no outstanding task exists, write "None."]
 
-## Goal
+2. Goal
 [What the user is trying to accomplish overall]
 
-## Constraints & Preferences
+3. Constraints & Preferences
 [User preferences, coding style, constraints, important decisions]
 
-## Completed Actions
+4. Completed Actions
 [Numbered list of concrete actions taken — include tool used, target, and outcome.
 Format each as: N. ACTION target — outcome [tool: name]
 Example:
@@ -864,7 +902,7 @@ Example:
 3. TEST `pytest tests/` — 3/50 failed: test_parse, test_validate, test_edge [tool: terminal]
 Be specific with file paths, commands, line numbers, and results.]
 
-## Active State
+5. Active State
 [Current working state — include:
 - Working directory and branch (if applicable)
 - Modified/created files with brief note on each
@@ -872,29 +910,30 @@ Be specific with file paths, commands, line numbers, and results.]
 - Any running processes or servers
 - Environment details that matter]
 
-## In Progress
+6. In Progress
 [Work currently underway — what was being done when compaction fired]
 
-## Blocked
+7. Blocked
 [Any blockers, errors, or issues not yet resolved. Include exact error messages.]
 
-## Key Decisions
+8. Key Decisions
 [Important technical decisions and WHY they were made]
 
-## Resolved Questions
-[Questions the user asked that were ALREADY answered — include the answer so it is not repeated]
+9. Resolved Questions
+[Questions the user asked that were ALREADY answered — include the answer so the next assistant does not re-answer them]
 
-## Pending User Asks
+10. Pending User Asks
 [Questions or requests from the user that have NOT yet been answered or fulfilled. If none, write "None."]
 
-## Relevant Files
+11. Relevant Files
 [Files read, modified, or created — with brief note on each]
 
-## Remaining Work
+12. Remaining Work
 [What remains to be done — framed as context, not instructions]
 
-## Critical Context
+13. Critical Context
 [Any specific values, error messages, configuration details, or data that would be lost without explicit preservation. NEVER include API keys, tokens, passwords, or credentials — write [REDACTED] instead.]
+</summary>
 
 Target ~{summary_budget} tokens. Be CONCRETE — include file paths, command outputs, error messages, line numbers, and specific values. Avoid vague descriptions like "made some changes" — say exactly what changed.
 
@@ -919,7 +958,7 @@ Update the summary using this exact structure. PRESERVE all existing information
             # First compaction: summarize from scratch
             prompt = f"""{_summarizer_preamble}
 
-Create a structured checkpoint summary for the conversation after earlier turns are compacted. The summary should preserve enough detail for continuity without re-reading the original turns.
+Create a structured handoff summary for a different assistant that will continue this conversation after earlier turns are compacted. The next assistant should be able to understand what happened without re-reading the original turns.
 
 TURNS TO SUMMARIZE:
 {content_to_summarize}
@@ -965,7 +1004,8 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             self._summary_failure_cooldown_until = 0.0
             self._summary_model_fallen_back = False
             self._last_summary_error = None
-            return self._with_summary_prefix(summary)
+            formatted = self.format_summary_output(summary)
+            return self._with_summary_prefix(formatted)
         except RuntimeError:
             # No provider configured — long cooldown, unlikely to self-resolve
             self._summary_failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN_SECONDS
@@ -1084,9 +1124,18 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         return text
 
     @staticmethod
+    def _strip_summary_prefix(summary: str) -> str:
+        """Return summary body without the current or legacy handoff prefix."""
+        text = (summary or "").strip()
+        for prefix in (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX):
+            if text.startswith(prefix):
+                return text[len(prefix):].lstrip()
+        return text
+
+    @staticmethod
     def _with_summary_prefix(summary: str) -> str:
         """Normalize summary text to the current compaction handoff format."""
-        text = cls._strip_summary_prefix(summary)
+        text = ContextCompressor._strip_summary_prefix(summary)
         return f"{SUMMARY_PREFIX}\n{text}" if text else SUMMARY_PREFIX
 
     @staticmethod
@@ -1296,8 +1345,8 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         if token_budget is None:
             token_budget = self.tail_token_budget
         n = len(messages)
-        # Hard minimum: always keep at least 3 messages in the tail
-        min_tail = min(3, n - head_end - 1) if n - head_end > 1 else 0
+        # Hard minimum: always keep at least preserve_recent_messages in the tail
+        min_tail = min(self.preserve_recent_messages, n - head_end - 1) if n - head_end > 1 else 0
         soft_ceiling = int(token_budget * 1.5)
         accumulated = 0
         cut_idx = n  # start from beyond the end
@@ -1383,8 +1432,8 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         self._last_aux_model_failure_error = None
         self._last_aux_model_failure_model = None
         n_messages = len(messages)
-        # Only need head + 3 tail messages minimum (token budget decides the real tail size)
-        _min_for_compress = self.protect_first_n + 3 + 1
+        # Only need head + preserve_recent_messages tail messages minimum (token budget decides the real tail size)
+        _min_for_compress = self.protect_first_n + self.preserve_recent_messages + 1
         if n_messages <= _min_for_compress:
             if not self.quiet_mode:
                 logger.warning(
@@ -1409,6 +1458,30 @@ The user has requested that this compaction PRIORITISE preserving all informatio
 
         # Use token-budget tail protection instead of fixed message count
         compress_end = self._find_tail_cut_by_tokens(messages, compress_start)
+
+        # ── Guard: if the protected tail alone already exceeds the budget ──
+        # Compressing the middle can't help if the tail itself is already too
+        # large — it will still overflow on the next call.  Return and let
+        # subsequent turns handle it once the tail shifts forward.
+        _tail_msgs = messages[compress_end:]
+        if _tail_msgs:
+            def _tail_token_estimate(m: dict) -> int:
+                content_len = len(str(m.get("content") or ""))
+                tc_args_len = sum(
+                    len(str(tc.get("function", {}).get("arguments", "")))
+                    for tc in (m.get("tool_calls") or [])
+                    if isinstance(tc, dict)
+                )
+                return content_len // _CHARS_PER_TOKEN + tc_args_len // _CHARS_PER_TOKEN + 10
+            _tail_tokens = sum(_tail_token_estimate(m) for m in _tail_msgs)
+            if _tail_tokens >= self.tail_token_budget:
+                if not self.quiet_mode:
+                    logger.warning(
+                        "Skipping compression: tail (~%d tokens) already at or "
+                        "above budget (%d). Will retry when tail shifts forward.",
+                        _tail_tokens, self.tail_token_budget,
+                    )
+                return messages
 
         if compress_start >= compress_end:
             return messages
