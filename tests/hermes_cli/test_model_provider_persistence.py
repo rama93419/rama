@@ -142,6 +142,9 @@ class TestProviderPersistsAfterModelSave:
                 "source": "gh auth token",
             },
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.models.fetch_github_model_catalog",
             return_value=[
                 {
@@ -156,11 +159,20 @@ class TestProviderPersistsAfterModelSave:
                 },
             ],
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.auth._prompt_model_selection",
             return_value="gpt-5.4",
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.main._prompt_reasoning_effort_selection",
             return_value="high",
+        ), patch(
+            "builtins.input",
+            side_effect=[""],
         ), patch(
             "hermes_cli.auth.deactivate_provider",
         ):
@@ -190,6 +202,9 @@ class TestProviderPersistsAfterModelSave:
                 "base_url": "acp://copilot",
             },
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.auth.resolve_external_process_provider_credentials",
             return_value={
                 "provider": "copilot-acp",
@@ -200,6 +215,9 @@ class TestProviderPersistsAfterModelSave:
                 "source": "process",
             },
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.auth.resolve_api_key_provider_credentials",
             return_value={
                 "provider": "copilot",
@@ -207,6 +225,9 @@ class TestProviderPersistsAfterModelSave:
                 "base_url": "https://api.githubcopilot.com",
                 "source": "gh auth token",
             },
+        ), patch(
+            "builtins.input",
+            side_effect=[""],
         ), patch(
             "hermes_cli.models.fetch_github_model_catalog",
             return_value=[
@@ -222,8 +243,14 @@ class TestProviderPersistsAfterModelSave:
                 },
             ],
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.auth._prompt_model_selection",
             return_value="gpt-5.4",
+        ), patch(
+            "builtins.input",
+            side_effect=[""],
         ), patch(
             "hermes_cli.auth.deactivate_provider",
         ):
@@ -301,7 +328,7 @@ class TestProviderPersistsAfterModelSave:
             lambda api_key=None, base_url=None, timeout=5.0: ["publisher/model-a"],
         )
 
-        with patch("builtins.input", side_effect=[""]):
+        with patch("builtins.input", side_effect=["", ""]):
             _model_flow_api_key_provider(load_config(), "lmstudio", "old-model")
 
         import yaml
@@ -396,11 +423,20 @@ class TestBaseUrlValidation:
             "hermes_cli.main._prompt_provider_choice",
             return_value=1,
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.models.fetch_api_models",
             return_value=["step-3.5-flash", "step-3-agent-lite"],
         ), patch(
+            "builtins.input",
+            side_effect=[""],
+        ), patch(
             "hermes_cli.auth._prompt_model_selection",
             return_value="step-3-agent-lite",
+        ), patch(
+            "builtins.input",
+            side_effect=[""],
         ), patch(
             "hermes_cli.auth.deactivate_provider",
         ):
