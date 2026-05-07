@@ -69,6 +69,7 @@ def _make_runner(session_db=None):
     adapter.rename_dm_topic = AsyncMock()
     runner.adapters = {Platform.TELEGRAM: adapter}
     runner._voice_mode = {}
+    runner._telegram_capability_hint_ts = {}
     runner.hooks = SimpleNamespace(
         emit=AsyncMock(),
         emit_collect=AsyncMock(return_value=[]),
