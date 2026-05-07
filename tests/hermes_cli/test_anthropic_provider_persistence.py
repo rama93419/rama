@@ -104,6 +104,7 @@ def test_read_anthropic_wif_config_does_not_mix_partial_env_with_auth_store(tmp_
     from agent.anthropic_adapter import read_anthropic_wif_config
 
     config = read_anthropic_wif_config()
+    assert config is not None
     assert config["source"] == "manual:wif"
     assert config["identity_token_file"] == "/tmp/auth-token.jwt"
     assert config["federation_rule_id"] == "fdrl_auth"
@@ -121,6 +122,7 @@ def test_read_anthropic_wif_config_prefers_complete_env_atomically(tmp_path, mon
     from agent.anthropic_adapter import read_anthropic_wif_config
 
     config = read_anthropic_wif_config()
+    assert config is not None
     assert config["source"] == "env:wif"
     assert config["federation_rule_id"] == "fdrl_env"
     assert config["identity_token_file"] == "/tmp/env-token.jwt"

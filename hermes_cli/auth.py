@@ -3999,15 +3999,14 @@ def get_anthropic_auth_status() -> Dict[str, Any]:
         }
 
     try:
-        from agent.anthropic_adapter import read_hermes_oauth_credentials, read_claude_code_credentials
+        from agent import anthropic_adapter as _anthropic_adapter
     except Exception:
-        read_hermes_oauth_credentials = None  # type: ignore[assignment]
-        read_claude_code_credentials = None  # type: ignore[assignment]
+        _anthropic_adapter = None
 
     hermes_creds = None
-    if read_hermes_oauth_credentials:
+    if _anthropic_adapter is not None:
         try:
-            hermes_creds = read_hermes_oauth_credentials()
+            hermes_creds = _anthropic_adapter.read_hermes_oauth_credentials()
         except Exception:
             hermes_creds = None
     if hermes_creds and hermes_creds.get("accessToken"):
@@ -4020,9 +4019,9 @@ def get_anthropic_auth_status() -> Dict[str, Any]:
         }
 
     cc_creds = None
-    if read_claude_code_credentials:
+    if _anthropic_adapter is not None:
         try:
-            cc_creds = read_claude_code_credentials()
+            cc_creds = _anthropic_adapter.read_claude_code_credentials()
         except Exception:
             cc_creds = None
     if cc_creds and cc_creds.get("accessToken"):
@@ -4107,7 +4106,7 @@ def get_external_process_provider_status(provider_id: str) -> Dict[str, Any]:
 
 def get_auth_status(provider_id: Optional[str] = None) -> Dict[str, Any]:
     """Generic auth status dispatcher."""
-    target = provider_id or get_active_provider()
+    target = str(provider_id or get_active_provider() or "")
     if target == "spotify":
         return get_spotify_auth_status()
     if target == "anthropic":

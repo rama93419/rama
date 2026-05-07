@@ -4011,14 +4011,31 @@ class HermesCLI:
                 "anthropic_force_bearer_auth": getattr(self, "_anthropic_force_bearer_auth", False),
             }
             effective_model = model_override or self.model
+            runtime_api_key = runtime.get("api_key")
+            if runtime_api_key is not None and not isinstance(runtime_api_key, str):
+                runtime_api_key = None
+            runtime_base_url = runtime.get("base_url")
+            if runtime_base_url is not None and not isinstance(runtime_base_url, str):
+                runtime_base_url = None
+            runtime_provider = runtime.get("provider")
+            if runtime_provider is not None and not isinstance(runtime_provider, str):
+                runtime_provider = None
+            runtime_api_mode = runtime.get("api_mode")
+            if runtime_api_mode is not None and not isinstance(runtime_api_mode, str):
+                runtime_api_mode = None
+            runtime_command = runtime.get("command")
+            if runtime_command is not None and not isinstance(runtime_command, str):
+                runtime_command = None
+            runtime_args_raw = runtime.get("args")
+            runtime_args = [str(arg) for arg in runtime_args_raw] if isinstance(runtime_args_raw, list) else None
             self.agent = AIAgent(
                 model=effective_model,
-                api_key=runtime.get("api_key"),
-                base_url=runtime.get("base_url"),
-                provider=runtime.get("provider"),
-                api_mode=runtime.get("api_mode"),
-                acp_command=runtime.get("command"),
-                acp_args=runtime.get("args"),
+                api_key=runtime_api_key,
+                base_url=runtime_base_url,
+                provider=runtime_provider,
+                api_mode=runtime_api_mode,
+                acp_command=runtime_command,
+                acp_args=runtime_args,
                 credential_pool=runtime.get("credential_pool"),
                 anthropic_force_bearer_auth=bool(runtime.get("anthropic_force_bearer_auth")),
                 max_iterations=self.max_turns,
@@ -4071,7 +4088,7 @@ class HermesCLI:
                 runtime.get("base_url"),
                 runtime.get("api_mode"),
                 runtime.get("command"),
-                tuple(runtime.get("args") or ()),
+                tuple(runtime_args or ()),
             )
 
             # Force-create DB row on /title intent, then apply title.
