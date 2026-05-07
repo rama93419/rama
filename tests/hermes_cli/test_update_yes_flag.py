@@ -9,10 +9,16 @@ Covers:
 """
 
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from hermes_cli.main import cmd_update
+
+
+# Sentinel return value for _install_hangup_protection — marks the no-op
+# state used by tests so _finalize_update_output skips its cleanup logic.
+_NO_HANGUP_STATE = {"installed": False, "log_file": None}
 
 
 def _make_run_side_effect(
@@ -50,6 +56,7 @@ def _make_run_side_effect(
 class TestUpdateYesConfigMigration:
     """--yes auto-answers the config-migration prompt and skips API-key prompts."""
 
+    @patch("hermes_cli.main._install_hangup_protection", return_value=_NO_HANGUP_STATE)
     @patch("hermes_cli.config.migrate_config")
     @patch("hermes_cli.config.check_config_version", return_value=(1, 2))
     @patch("hermes_cli.config.get_missing_config_fields", return_value=[])
@@ -64,6 +71,7 @@ class TestUpdateYesConfigMigration:
         _mock_missing_cfg,
         _mock_version,
         mock_migrate,
+        _mock_ihp,
         capsys,
     ):
         mock_run.side_effect = _make_run_side_effect(
@@ -89,6 +97,7 @@ class TestUpdateYesConfigMigration:
         # The "Would you like to configure them now?" prompt text never appears.
         assert "Would you like to configure them now?" not in out
 
+    @patch("hermes_cli.main._install_hangup_protection", return_value=_NO_HANGUP_STATE)
     @patch("hermes_cli.config.migrate_config")
     @patch("hermes_cli.config.check_config_version", return_value=(1, 2))
     @patch("hermes_cli.config.get_missing_config_fields", return_value=[])
@@ -103,6 +112,7 @@ class TestUpdateYesConfigMigration:
         _mock_missing_cfg,
         _mock_version,
         mock_migrate,
+        _mock_ihp,
         capsys,
     ):
         """Regression guard: without --yes, the TTY prompt path still fires."""
@@ -113,11 +123,13 @@ class TestUpdateYesConfigMigration:
 
         args = SimpleNamespace(yes=False)
 
-        with patch("builtins.input", return_value="n") as mock_input, patch(
-            "hermes_cli.main.sys"
-        ) as mock_sys:
-            mock_sys.stdin.isatty.return_value = True
-            mock_sys.stdout.isatty.return_value = True
+        # Patch sys.stdin / sys.stdout isatty on the *real* objects (not the
+        # whole sys module).  _install_hangup_protection is already neutralised
+        # above so it won't wrap sys.stdout in _UpdateOutputStream, which would
+        # otherwise mask the isatty patch in a CI non-TTY environment.
+        with patch("builtins.input", return_value="n") as mock_input, \
+             patch.object(sys.stdin, "isatty", return_value=True), \
+             patch.object(sys.stdout, "isatty", return_value=True):
             cmd_update(args)
             # The user was actually prompted.
             assert mock_input.called
@@ -128,6 +140,7 @@ class TestUpdateYesConfigMigration:
 class TestUpdateYesStashRestore:
     """--yes auto-restores the pre-update autostash without prompting."""
 
+    @patch("hermes_cli.main._install_hangup_protection", return_value=_NO_HANGUP_STATE)
     @patch("hermes_cli.main._restore_stashed_changes")
     @patch(
         "hermes_cli.main._stash_local_changes_if_needed",
@@ -147,6 +160,7 @@ class TestUpdateYesStashRestore:
         _mock_version,
         _mock_stash,
         mock_restore,
+        _mock_ihp,
         capsys,
     ):
         # Not on main → cmd_update switches to main → autostash fires.
