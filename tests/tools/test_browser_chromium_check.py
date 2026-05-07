@@ -52,11 +52,13 @@ class TestChromiumInstalled:
         assert bt._chromium_installed() is True
 
     def test_false_when_dir_empty(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
         monkeypatch.setattr("os.path.expanduser", lambda p: str(tmp_path / "fakehome"))
         assert bt._chromium_installed() is False
 
     def test_false_when_only_unrelated_browsers(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
         monkeypatch.setattr("os.path.expanduser", lambda p: str(tmp_path / "fakehome"))
         (tmp_path / "firefox-1234").mkdir()
@@ -64,6 +66,7 @@ class TestChromiumInstalled:
         assert bt._chromium_installed() is False
 
     def test_false_when_path_not_a_dir(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         # User points PLAYWRIGHT_BROWSERS_PATH at a file by mistake.
         bogus = tmp_path / "nope"
         bogus.write_text("")
@@ -82,6 +85,7 @@ class TestChromiumInstalled:
 
 class TestCheckBrowserRequirementsChromium:
     def test_local_mode_missing_chromium_returns_false(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         monkeypatch.setattr(bt, "_is_camofox_mode", lambda: False)
         monkeypatch.setattr(bt, "_find_agent_browser", lambda: "/usr/local/bin/agent-browser")
         monkeypatch.setattr(bt, "_requires_real_termux_browser_install", lambda _: False)
@@ -134,6 +138,7 @@ class TestRunBrowserCommandChromiumGuard:
     """
 
     def test_local_mode_missing_chromium_returns_error_immediately(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         monkeypatch.setattr(bt, "_find_agent_browser", lambda: "/usr/local/bin/agent-browser")
         monkeypatch.setattr(bt, "_requires_real_termux_browser_install", lambda _: False)
         monkeypatch.setattr(bt, "_is_local_mode", lambda: True)
@@ -152,6 +157,7 @@ class TestRunBrowserCommandChromiumGuard:
         assert "Chromium" in result["error"]
 
     def test_docker_hint_mentions_image_pull(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         monkeypatch.setattr(bt, "_find_agent_browser", lambda: "/usr/local/bin/agent-browser")
         monkeypatch.setattr(bt, "_requires_real_termux_browser_install", lambda _: False)
         monkeypatch.setattr(bt, "_is_local_mode", lambda: True)
@@ -164,6 +170,7 @@ class TestRunBrowserCommandChromiumGuard:
         assert "docker pull" in result["error"].lower()
 
     def test_non_docker_hint_mentions_agent_browser_install(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda x: None)
         monkeypatch.setattr(bt, "_find_agent_browser", lambda: "/usr/local/bin/agent-browser")
         monkeypatch.setattr(bt, "_requires_real_termux_browser_install", lambda _: False)
         monkeypatch.setattr(bt, "_is_local_mode", lambda: True)
