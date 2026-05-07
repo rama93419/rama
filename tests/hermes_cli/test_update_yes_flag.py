@@ -11,7 +11,7 @@ Covers:
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 from hermes_cli.main import cmd_update
 
@@ -161,18 +161,30 @@ class TestUpdateYesStashRestore:
 
         args = SimpleNamespace(yes=True)
 
-        # Use context-managers for the hermes_cli.main patches to ensure
-        # correct ordering under xdist workers, where @patch decorators
-        # on module-level names can sometimes fail to apply in time.
-        with patch(
-            "hermes_cli.main._install_hangup_protection",
-            return_value=_NO_HANGUP_STATE,
-        ), patch(
-            "hermes_cli.main._stash_local_changes_if_needed",
-            return_value="stash@{0}",
-        ), patch(
-            "hermes_cli.main._restore_stashed_changes",
-        ) as mock_restore:
+        # Directly replace functions in cmd_update.__globals__ (same dict
+        # that LOAD_GLOBAL reads at runtime).  This bypasses any module-
+        # resolution quirks that can occur under xdist in CI, where even
+        # with patch("hermes_cli.main._stash_local_changes_if_needed", …)
+        # fails to take effect.
+        globs = cmd_update.__globals__
+        orig = {
+            key: globs[key]
+            for key in (
+                "_install_hangup_protection",
+                "_stash_local_changes_if_needed",
+                "_restore_stashed_changes",
+            )
+        }
+        mock_restore = MagicMock()
+        try:
+            globs["_install_hangup_protection"] = MagicMock(
+                return_value=_NO_HANGUP_STATE
+            )
+            globs["_stash_local_changes_if_needed"] = MagicMock(
+                return_value="stash@{0}"
+            )
+            globs["_restore_stashed_changes"] = mock_restore
+
             cmd_update(args)
 
             # _restore_stashed_changes was called, and called with
@@ -183,3 +195,6 @@ class TestUpdateYesStashRestore:
                 assert call.kwargs.get("prompt_user") is False, (
                     f"Expected prompt_user=False under --yes, got {call.kwargs}"
                 )
+        finally:
+            for key, val in orig.items():
+                globs[key] = val
