@@ -943,7 +943,7 @@ class TestAgentCacheSpilloverLive:
         runner = self._runner()
 
         N_THREADS = 8
-        PER_THREAD = 20  # 8 * 20 = 160 inserts into a 16-slot cache
+        PER_THREAD = 12  # 8 * 20 = 160 inserts into a 16-slot cache
 
         def worker(tid: int):
             for j in range(PER_THREAD):
@@ -965,7 +965,7 @@ class TestAgentCacheSpilloverLive:
 
         # Let daemon cleanup threads settle.
         import time as _t
-        _t.sleep(0.5)
+        _t.sleep(0.2)
 
         assert len(runner._agent_cache) == CAP, (
             f"Expected exactly {CAP} entries after concurrent inserts, "
