@@ -224,8 +224,8 @@ class TestBuildJobPromptWithScript:
             "script": str(script),
         }
         prompt = _build_job_prompt(job)
-        assert "no output" in prompt.lower()
-        assert "Check status." in prompt
+        assert prompt is None, "Empty script output should return None to skip AI call"
+        assert True  # prompt is None, AI call skipped
 
 
 class TestCronjobToolScript:

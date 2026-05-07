@@ -1397,7 +1397,7 @@ class SessionDB:
             num_tool_calls = len(tool_calls) if isinstance(tool_calls, list) else 1
 
         # Compute embedding outside the write txn (I/O operation)
-        embed_text = (content or "").strip()
+        embed_text = (stored_content or "").strip()
         message_embedding = self._compute_embedding(embed_text) if self._embedding_base_url else None
 
         def _do(conn):
