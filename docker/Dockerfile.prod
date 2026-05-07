@@ -1,0 +1,40 @@
+# Single stage: Production Hermes Docker image
+FROM docker.m.daocloud.io/library/python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1
+
+# Install system dependencies
+# - tini: PID 1, reaps zombies
+# - git, openssh-client: git operations, SSH key support
+# - ripgrep: content search in terminal tool
+# - procps: ps/kill for process management
+RUN sed -i 's|http://deb.debian.org|https://mirrors.ustc.edu.cn|g' /etc/apt/sources.list.d/debian.sources && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        tini ca-certificates git openssh-client ripgrep procps && \
+    rm -rf /var/lib/apt/lists/*
+
+# Non-root user for runtime (default uid 10000, remapped at runtime via entrypoint)
+RUN useradd -u 10000 -m -d /opt/data hermes
+
+# Create data directory owned by hermes user
+RUN mkdir -p /opt/data && chown hermes:hermes /opt/data
+
+# Use Chinese PyPI mirror for faster downloads
+ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+ENV PIP_TRUSTED_HOST=mirrors.aliyun.com
+
+# Copy source code
+WORKDIR /opt/hermes
+COPY . .
+
+# Install hermes-agent with minimal extras (WeChat gateway + CLI + tools)
+RUN pip install --no-cache-dir -e ".[cli,cron,mcp,acp,web]"
+
+# Data volume
+ENV HERMES_HOME=/opt/data
+ENV PATH="/opt/data/.local/bin:${PATH}"
+VOLUME [ "/opt/data" ]
+
+ENTRYPOINT [ "/usr/bin/tini", "-g", "--", "/opt/hermes/docker/entrypoint.sh" ]
+CMD [ "hermes" ]

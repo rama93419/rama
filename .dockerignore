@@ -14,6 +14,9 @@ node_modules
 .env
 
 *.md
+!docker/SOUL.md
+!README.md
+!AGENTS.md
 
 # Runtime data (bind-mounted at /opt/data; must not leak into build context)
 data/

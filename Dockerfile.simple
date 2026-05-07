@@ -1,0 +1,28 @@
+FROM docker.m.daocloud.io/library/python:3.11-slim
+
+# Disable Python stdout buffering
+ENV PYTHONUNBUFFERED=1
+
+# Install system dependencies
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        git openssh-client ripgrep procps tini ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Copy source code
+WORKDIR /opt/hermes
+COPY . .
+
+# Install hermes-agent from source (core deps only — skip heavy extras)
+RUN pip install --no-cache-dir -e .[cli,cron,mcp,pty,acp]
+
+# Non-root user for runtime
+RUN useradd -u 10000 -m -d /opt/data hermes
+
+# Data volume for config, sessions, skills
+ENV HERMES_HOME=/opt/data
+VOLUME [ "/opt/data" ]
+
+# Entrypoint with tini for proper signal handling
+ENTRYPOINT [ "/usr/bin/tini", "-g", "--" ]
+CMD [ "hermes" ]
