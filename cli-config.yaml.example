@@ -602,7 +602,8 @@ agent:
 #   - A preset like "hermes-cli" or "hermes-telegram" (curated tool set)
 #   - A list of individual toolsets to compose your own (see list below)
 #
-# Supported platform keys: cli, telegram, discord, whatsapp, slack, qqbot, teams, google_chat
+# Supported platform keys include: cli, telegram, discord, whatsapp, slack, signal,
+# api_server, web, mobile_chat, qqbot, yuanbao, cron, and plugin platforms.
 #
 # Examples:
 #
@@ -623,6 +624,15 @@ agent:
 #   platform_toolsets:
 #     discord: [web, vision, skills, todo]
 #
+#   # API server client surfaces selected per request with X-Platform:
+#   #   no header              -> api_server
+#   #   X-Platform: web        -> web
+#   #   X-Platform: mobile_chat -> mobile_chat
+#   platform_toolsets:
+#     api_server: [hermes-api-server]
+#     web: [web, vision, skills, todo, memory, session_search]
+#     mobile_chat: []
+#
 # If not set, defaults are:
 #   cli:           hermes-cli            (everything + cronjob management)
 #   telegram:      hermes-telegram       (terminal, file, web, vision, image, tts, browser, skills, todo, cronjob, messaging)
@@ -630,6 +640,9 @@ agent:
 #   whatsapp:      hermes-whatsapp       (same as telegram)
 #   slack:         hermes-slack          (same as telegram)
 #   signal:        hermes-signal         (same as telegram)
+#   api_server:    hermes-api-server     (full HTTP agent tool surface)
+#   web:           hermes-web            (browser-facing client surface, no terminal/file tools)
+#   mobile_chat:   hermes-mobile-chat    (lightweight API chat, no tools by default)
 #   homeassistant: hermes-homeassistant  (same as telegram)
 #   qqbot:            hermes-qqbot            (same as telegram)
 #   teams:            hermes-teams            (same as telegram)
@@ -642,6 +655,9 @@ platform_toolsets:
   whatsapp: [hermes-whatsapp]
   slack: [hermes-slack]
   signal: [hermes-signal]
+  api_server: [hermes-api-server]
+  web: [hermes-web]
+  mobile_chat: [hermes-mobile-chat]
   homeassistant: [hermes-homeassistant]
   qqbot: [hermes-qqbot]
   yuanbao: [hermes-yuanbao]
@@ -696,6 +712,9 @@ platform_toolsets:
 #   hermes-discord   - Same as hermes-telegram
 #   hermes-whatsapp  - Same as hermes-telegram
 #   hermes-slack     - Same as hermes-telegram
+#   hermes-api-server - Full API-server tool surface, excluding interactive UI tools
+#   hermes-web       - Web/API client surface without local execution or file-system tools
+#   hermes-mobile-chat - No-tool lightweight chat surface for constrained clients
 #
 # COMPOSITE:
 #   debugging    - terminal + web + file
