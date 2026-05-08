@@ -3387,13 +3387,13 @@ class AIAgent:
         # to inline extraction when no structured reasoning was found.
         content = getattr(assistant_message, "content", None)
         if not reasoning_parts and isinstance(content, list):
-            assistant_message.content = ""
+            assistant_message.content = "\n".join(str(p.get("text") or p.get("content") or "") if isinstance(p, dict) else str(p)
+                for p in content if not (isinstance(p, dict) and p.get("type") == "thinking"))
             for part in content:
                 if not isinstance(part, dict) or part.get("type") != "thinking":
                     continue
                 cleaned = str(part.get("thinking") or part.get("content") or "").strip()
-                if cleaned and cleaned not in reasoning_parts:
-                    reasoning_parts.append(cleaned)
+                if cleaned and cleaned not in reasoning_parts: reasoning_parts.append(cleaned)
         elif not reasoning_parts and isinstance(content, str) and content:
             for tag in ("think", "thinking", "thought", "reasoning", "REASONING_SCRATCHPAD"):
                 for block in re.findall(rf"<{tag}>(.*?)</{tag}>", content, flags=re.DOTALL | re.IGNORECASE):
