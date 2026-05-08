@@ -154,8 +154,15 @@ class TestUpdateYesStashRestore:
         _mock_version,
         _mock_stash,
         mock_restore,
+        monkeypatch,
+        tmp_path,
         capsys,
     ):
+        import hermes_cli.main as cli_main
+
+        (tmp_path / ".git").mkdir()
+        monkeypatch.setattr(cli_main, "PROJECT_ROOT", tmp_path)
+
         # Not on main → cmd_update switches to main → autostash fires.
         mock_run.side_effect = _make_run_side_effect(
             branch="feature-branch", verify_ok=True, commit_count="1", dirty=True
@@ -172,7 +179,7 @@ class TestUpdateYesStashRestore:
         with patch.object(_sys.stdin, "isatty", return_value=True), patch.object(
             _sys.stdout, "isatty", return_value=True
         ):
-            cmd_update(args)
+            cli_main.cmd_update(args)
 
         # _restore_stashed_changes was called, and called with prompt_user=False
         # every time (so the user never sees "Restore local changes now?").
