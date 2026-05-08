@@ -1961,9 +1961,7 @@ class AIAgent:
             _custom_providers = _agent_cfg.get("custom_providers")
             if not isinstance(_custom_providers, list):
                 _custom_providers = []
-        self._custom_providers = _custom_providers
-
-        # Check custom_providers per-model context_length
+        self._custom_providers = _custom_providers  # Cache for aux compression probe.
         if _config_context_length is None and _custom_providers:
             try:
                 from hermes_cli.config import get_custom_provider_context_length
@@ -2734,8 +2732,7 @@ class AIAgent:
                 api_key=aux_api_key,
                 config_context_length=getattr(self, "_aux_compression_context_length_config", None),
                 custom_providers=getattr(self, "_custom_providers", None),
-                # Each model must be resolved with its own provider so that
-                # provider-specific paths (e.g. Bedrock static table, OpenRouter API)
+                # Resolve provider-specific paths (e.g. Bedrock static table)
                 # are invoked for the correct client, not inherited from the main model.
                 provider=(_aux_cfg_provider if _aux_cfg_provider and _aux_cfg_provider != "auto" else getattr(self, "provider", "")),
             )
