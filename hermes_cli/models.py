@@ -470,6 +470,7 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "@cf/qwen/qwen1.5-7b-chat-awq",
         "@cf/phi-2/phi-2",
         "@cf/google/gemma-7b-it",
+        "@cf/moonshotai/kimi-k2.6"
     ],
 }
 
@@ -2041,6 +2042,22 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
             from hermes_cli.auth import resolve_api_key_provider_credentials
 
             creds = resolve_api_key_provider_credentials("gmi")
+            api_key = str(creds.get("api_key") or "").strip()
+            base_url = str(creds.get("base_url") or "").strip()
+            if api_key and base_url:
+                live = fetch_api_models(api_key, base_url)
+                if live:
+                    return live
+        except Exception:
+            pass
+
+    # Generic api_key providers (Cloudflare, DeepSeek, xAI, etc.)
+    from hermes_cli.auth import PROVIDER_REGISTRY
+    pconfig = PROVIDER_REGISTRY.get(normalized)
+    if pconfig and pconfig.auth_type == "api_key":
+        try:
+            from hermes_cli.auth import resolve_api_key_provider_credentials
+            creds = resolve_api_key_provider_credentials(normalized)
             api_key = str(creds.get("api_key") or "").strip()
             base_url = str(creds.get("base_url") or "").strip()
             if api_key and base_url:
