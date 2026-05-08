@@ -474,7 +474,12 @@ docker restart hermes
 ### Checking container health
 
 ```sh
-docker logs --tail 50 hermes          # Recent logs
-docker run -it --rm nousresearch/hermes-agent:latest version     # Verify version
-docker stats hermes                    # Resource usage
+# Recent logs
+docker logs --tail 50 hermes
+
+# Verify version
+docker run -it --rm nousresearch/hermes-agent:latest version
+
+# Resource usage
+docker stats hermes
 ```
