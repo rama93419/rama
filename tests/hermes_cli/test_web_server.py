@@ -2213,3 +2213,27 @@ class TestPtyWebSocket:
             ):
                 pass
         assert exc.value.code == 4400
+
+    def test_get_status_treats_pid_probe_error_as_not_running(self, monkeypatch):
+        import gateway.config as gateway_config
+        import hermes_cli.web_server as web_server
+
+        class _GatewayConfig:
+            def get_connected_platforms(self):
+                return []
+
+        def raise_probe_error():
+            raise SystemError("OSError returned a result with an exception set")
+
+        monkeypatch.setattr(web_server, "get_running_pid", raise_probe_error)
+        monkeypatch.setattr(web_server, "read_runtime_status", lambda: None)
+        monkeypatch.setattr(web_server, "_GATEWAY_HEALTH_URL", None)
+        monkeypatch.setattr(web_server, "check_config_version", lambda: (1, 1))
+        monkeypatch.setattr(gateway_config, "load_gateway_config", lambda: _GatewayConfig())
+
+        resp = self.client.get("/api/status")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["gateway_running"] is False
+        assert data["gateway_pid"] is None

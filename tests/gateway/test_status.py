@@ -787,3 +787,48 @@ class TestPlannedStopMarker:
         ok = status.write_planned_stop_marker(target_pid=12345)
 
         assert ok is False
+
+class TestPidExists:
+    def test_returns_false_for_windows_openprocess_invalid_parameter(self, monkeypatch):
+        import sys
+
+        monkeypatch.setattr(status, "_IS_WINDOWS", True)
+        monkeypatch.setitem(sys.modules, "psutil", None)
+
+        class _Fn:
+            restype = None
+
+            def __init__(self, result):
+                self.result = result
+
+            def __call__(self, *args):
+                return self.result
+
+        class _Kernel32:
+            def __init__(self):
+                self.OpenProcess = _Fn(None)
+                self.WaitForSingleObject = _Fn(0x00000102)
+                self.GetLastError = _Fn(87)
+                self.CloseHandle = _Fn(True)
+
+        class _Ctypes:
+            c_void_p = object
+            c_uint = object
+            windll = type("windll", (), {"kernel32": _Kernel32()})()
+
+        monkeypatch.setitem(sys.modules, "ctypes", _Ctypes)
+
+        assert status._pid_exists(12345) is False
+
+    def test_posix_probe_errors_mean_not_alive(self, monkeypatch):
+        import sys
+
+        monkeypatch.setattr(status, "_IS_WINDOWS", False)
+        monkeypatch.setitem(sys.modules, "psutil", None)
+
+        def raise_oserror(pid, sig):
+            raise OSError(87, "The parameter is incorrect")
+
+        monkeypatch.setattr(status.os, "kill", raise_oserror)
+
+        assert status._pid_exists(12345) is False
