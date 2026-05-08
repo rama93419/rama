@@ -15,7 +15,9 @@ from tools import browser_tool as bt
 
 
 @pytest.fixture(autouse=True)
-def _reset_chromium_cache():
+def _reset_chromium_cache(monkeypatch):
+    monkeypatch.delenv("AGENT_BROWSER_EXECUTABLE_PATH", raising=False)
+    monkeypatch.setattr(bt.shutil, "which", lambda *args, **kwargs: None)
     bt._cached_chromium_installed = None
     yield
     bt._cached_chromium_installed = None

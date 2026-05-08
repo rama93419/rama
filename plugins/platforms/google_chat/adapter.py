@@ -2856,18 +2856,17 @@ def _validate_config(config: PlatformConfig) -> bool:
 
 
 def _check_for_registry() -> bool:
-    """``check_fn`` for the platform registry pass — stricter than the
-    deps-only ``check_google_chat_requirements``.
+    """``check_fn`` for the platform registry pass.
 
     The registry pass at ``gateway/config.py:_apply_env_overrides`` adds
     the platform to ``cfg.platforms`` whenever ``check_fn`` returns True.
-    For backward compat with the pre-plugin behavior, we ALSO require
-    the minimum Pub/Sub env vars so an unconfigured user doesn't
-    accidentally see ``google_chat`` enabled. This matches the legacy
-    ``if gc_project and gc_subscription`` gate.
+    For backward compat with the pre-plugin behavior, require the minimum
+    Pub/Sub env vars so an unconfigured user doesn't accidentally see
+    ``google_chat`` enabled. Do not also gate on optional import
+    availability here: tests and status/config loading may seed env-only
+    configuration before Google client libraries are importable, while
+    adapter construction still checks dependencies before connecting.
     """
-    if not check_google_chat_requirements():
-        return False
     project = (
         os.getenv("GOOGLE_CHAT_PROJECT_ID")
         or os.getenv("GOOGLE_CLOUD_PROJECT")
