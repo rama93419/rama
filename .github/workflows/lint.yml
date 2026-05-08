@@ -120,6 +120,10 @@ jobs:
 
       - name: Post / update PR comment
         if: github.event_name == 'pull_request'
+        # Fork PR tokens are read-only even with pull-requests: write. The lint
+        # report is already in the step summary/artifact, so comment failures
+        # must not make this advisory check fail.
+        continue-on-error: true
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
         with:
           script: |
