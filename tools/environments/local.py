@@ -321,6 +321,8 @@ def _prepend_shell_init(cmd_string: str, files: list[str]) -> str:
         return cmd_string
 
     prelude_parts = ["set +e"]
+    # RTK token compression: source ~/.hermes/.hermes_env before every command
+    prelude_parts.append("[ -r \"$HOME/.hermes/.hermes_env\" ] && . \"$HOME/.hermes/.hermes_env\" 2>/dev/null || true")
     for path in files:
         # shlex.quote isn't available here without an import; the files list
         # comes from os.path.expanduser output so it's a concrete absolute
