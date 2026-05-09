@@ -66,7 +66,18 @@ def _locales_dir() -> Path:
     checkouts find it without PYTHONPATH gymnastics.
     """
     # agent/i18n.py -> agent/ -> repo root
-    return Path(__file__).resolve().parent.parent / "locales"
+    primary = Path(__file__).resolve().parent.parent / "locales"
+    if primary.is_dir():
+        return primary
+
+    # In packaged/isolated test runs ``agent`` may be imported from an
+    # installed environment while the source checkout remains the process cwd.
+    # Fall back there so catalog lookups do not degrade to returning bare keys.
+    cwd_locales = Path.cwd() / "locales"
+    if cwd_locales.is_dir():
+        return cwd_locales
+
+    return primary
 
 
 def _normalize_lang(value: Any) -> str:

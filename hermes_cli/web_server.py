@@ -3023,8 +3023,10 @@ def _ws_client_is_allowed(ws: "WebSocket") -> bool:
 # Per-channel subscriber registry used by /api/pub (PTY-side gateway → dashboard)
 # and /api/events (dashboard → browser sidebar).  Keyed by an opaque channel id
 # the chat tab generates on mount; entries auto-evict when the last subscriber
-# drops AND the publisher has disconnected.
-_event_channels: dict[str, set] = {}
+# drops AND the publisher has disconnected. Values are per-subscriber queues,
+# not websocket objects, so each /api/events handler performs its own writes
+# instead of another connection's publisher task writing to it.
+_event_channels: dict[str, set[asyncio.Queue[str]]] = {}
 _event_lock = asyncio.Lock()
 
 
@@ -3093,10 +3095,11 @@ async def _broadcast_event(channel: str, payload: str) -> None:
 
     for sub in subs:
         try:
-            await sub.send_text(payload)
-        except Exception:
-            # Subscriber went away mid-send; the /api/events finally clause
-            # will remove it from the registry on its next iteration.
+            sub.put_nowait(payload)
+        except asyncio.QueueFull:
+            # Subscribers only use a small in-process queue. If a browser tab
+            # stops draining events, drop new sidecar frames instead of letting
+            # the PTY publisher block the chat session.
             pass
 
 
@@ -3311,23 +3314,46 @@ async def events_ws(ws: WebSocket) -> None:
 
     await ws.accept()
 
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=100)
+
     async with _event_lock:
-        _event_channels.setdefault(channel, set()).add(ws)
+        _event_channels.setdefault(channel, set()).add(queue)
+
+    async def _wait_for_disconnect() -> None:
+        try:
+            while True:
+                # Subscribers normally do not send application messages; this
+                # task exists only to observe a client close while the main task
+                # is waiting for queued events.
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            pass
+
+    disconnect_task = asyncio.create_task(_wait_for_disconnect())
 
     try:
         while True:
-            # Subscribers don't speak — the receive() just blocks until
-            # disconnect so the connection stays open as long as the
-            # browser holds it.
-            await ws.receive_text()
-    except WebSocketDisconnect:
+            get_task = asyncio.create_task(queue.get())
+            done, pending = await asyncio.wait(
+                {get_task, disconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+
+            if disconnect_task in done:
+                break
+
+            await ws.send_text(get_task.result())
+    except (WebSocketDisconnect, asyncio.CancelledError):
         pass
     finally:
+        disconnect_task.cancel()
         async with _event_lock:
             subs = _event_channels.get(channel)
 
             if subs is not None:
-                subs.discard(ws)
+                subs.discard(queue)
 
                 if not subs:
                     _event_channels.pop(channel, None)
