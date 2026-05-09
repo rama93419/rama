@@ -13,6 +13,19 @@ from agent import i18n
 LOCALES_DIR = Path(__file__).resolve().parents[2] / "locales"
 
 
+@pytest.fixture(autouse=True)
+def _clear_i18n_state():
+    if hasattr(i18n._config_language_cached, "cache_clear"):
+        i18n._config_language_cached.cache_clear()
+    with i18n._catalog_lock:
+        i18n._catalog_cache.clear()
+    yield
+    if hasattr(i18n._config_language_cached, "cache_clear"):
+        i18n._config_language_cached.cache_clear()
+    with i18n._catalog_lock:
+        i18n._catalog_cache.clear()
+
+
 def _load_raw(lang: str) -> dict:
     with (LOCALES_DIR / f"{lang}.yaml").open("r", encoding="utf-8") as f:
         return yaml.safe_load(f)
