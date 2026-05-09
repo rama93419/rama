@@ -2034,6 +2034,7 @@ class AIAgent:
         compression_enabled = str(_compression_cfg.get("enabled", True)).lower() in ("true", "1", "yes")
         compression_target_ratio = float(_compression_cfg.get("target_ratio", 0.20))
         compression_protect_last = int(_compression_cfg.get("protect_last_n", 20))
+        compression_min_tail_users = int(_compression_cfg.get("min_tail_user_messages", 3))
 
         # Read optional explicit context_length override for the auxiliary
         # compression model. Custom endpoints often cannot report this via
@@ -2236,6 +2237,7 @@ class AIAgent:
                 threshold_percent=compression_threshold,
                 protect_first_n=3,
                 protect_last_n=compression_protect_last,
+                min_tail_user_messages=compression_min_tail_users,
                 summary_target_ratio=compression_target_ratio,
                 summary_model_override=None,
                 quiet_mode=self.quiet_mode,
