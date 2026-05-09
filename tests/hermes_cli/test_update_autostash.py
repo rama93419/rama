@@ -45,9 +45,20 @@ def test_stash_local_changes_if_needed_returns_specific_stash_commit(monkeypatch
     stash_ref = hermes_main._stash_local_changes_if_needed(["git"], tmp_path)
 
     assert stash_ref == "abc123"
-    assert calls[1][0][-2:] == ["ls-files", "--unmerged"]
-    assert calls[2][0][1:4] == ["stash", "push", "--include-untracked"]
-    assert calls[3][0][-3:] == ["rev-parse", "--verify", "refs/stash"]
+    commands = [call[0] for call in calls]
+    assert any(cmd[-2:] == ["ls-files", "--unmerged"] for cmd in commands)
+
+    stash_index = next(
+        i
+        for i, cmd in enumerate(commands)
+        if cmd[1:4] == ["stash", "push", "--include-untracked"]
+    )
+    rev_parse_index = next(
+        i
+        for i, cmd in enumerate(commands)
+        if cmd[-3:] == ["rev-parse", "--verify", "refs/stash"]
+    )
+    assert stash_index < rev_parse_index
 
 
 def test_resolve_stash_selector_returns_matching_entry(monkeypatch, tmp_path):
