@@ -13,6 +13,27 @@ from agent import i18n
 LOCALES_DIR = Path(__file__).resolve().parents[2] / "locales"
 
 
+def _clear_i18n_caches():
+    cache_clear = getattr(i18n._config_language_cached, "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+    with i18n._catalog_lock:
+        i18n._catalog_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def reset_i18n_cache_between_tests():
+    """Keep catalog/config cache mutations from leaking across tests.
+
+    Some tests intentionally point i18n at temporary incomplete catalogs.  The
+    catalog cache is process-global, so reset before and after each test to
+    avoid order-dependent misses in later tests running on the same worker.
+    """
+    _clear_i18n_caches()
+    yield
+    _clear_i18n_caches()
+
+
 def _load_raw(lang: str) -> dict:
     with (LOCALES_DIR / f"{lang}.yaml").open("r", encoding="utf-8") as f:
         return yaml.safe_load(f)
