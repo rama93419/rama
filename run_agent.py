@@ -3529,17 +3529,17 @@ class AIAgent:
         # instead of returning structured reasoning fields.  Only fall back
         # to inline extraction when no structured reasoning was found.
         content = getattr(assistant_message, "content", None)
-        if not reasoning_parts and isinstance(content, str) and content:
-            inline_patterns = (
-                r"<think>(.*?)</think>",
-                r"<thinking>(.*?)</thinking>",
-                r"<thought>(.*?)</thought>",
-                r"<reasoning>(.*?)</reasoning>",
-                r"<REASONING_SCRATCHPAD>(.*?)</REASONING_SCRATCHPAD>",
-            )
-            for pattern in inline_patterns:
-                flags = re.DOTALL | re.IGNORECASE
-                for block in re.findall(pattern, content, flags=flags):
+        if not reasoning_parts and isinstance(content, list):
+            assistant_message.content = "\n".join(str(p.get("text") or p.get("content") or "") if isinstance(p, dict) else str(p)
+                for p in content if not (isinstance(p, dict) and p.get("type") == "thinking"))
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "thinking":
+                    continue
+                cleaned = str(part.get("thinking") or part.get("content") or "").strip()
+                if cleaned and cleaned not in reasoning_parts: reasoning_parts.append(cleaned)
+        elif not reasoning_parts and isinstance(content, str) and content:
+            for tag in ("think", "thinking", "thought", "reasoning", "REASONING_SCRATCHPAD"):
+                for block in re.findall(rf"<{tag}>(.*?)</{tag}>", content, flags=re.DOTALL | re.IGNORECASE):
                     cleaned = block.strip()
                     if cleaned and cleaned not in reasoning_parts:
                         reasoning_parts.append(cleaned)
