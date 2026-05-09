@@ -102,7 +102,12 @@ OpenAI = _OpenAIProxy()  # module-level name, resolves lazily on call/isinstance
 from agent.credential_pool import load_pool
 from hermes_cli.config import get_hermes_home
 from hermes_constants import OPENROUTER_BASE_URL
-from utils import base_url_host_matches, base_url_hostname, normalize_proxy_env_vars
+from utils import (
+    base_url_host_matches,
+    base_url_hostname,
+    model_forces_max_completion_tokens,
+    normalize_proxy_env_vars,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2979,21 +2984,25 @@ def get_auxiliary_extra_body() -> dict:
     return dict(NOUS_EXTRA_BODY) if auxiliary_is_nous else {}
 
 
-def auxiliary_max_tokens_param(value: int) -> dict:
+def auxiliary_max_tokens_param(value: int, model: str = "") -> dict:
     """Return the correct max tokens kwarg for the auxiliary client's provider.
-    
-    OpenRouter and local models use 'max_tokens'. Direct OpenAI with newer
-    models (gpt-4o, o-series, gpt-5+) requires 'max_completion_tokens'.
+
+    OpenRouter and local models use 'max_tokens'. Direct OpenAI *or* any
+    endpoint serving a model family that enforces max_completion_tokens
+    (gpt-4o, gpt-4.1, gpt-5, o-series) requires 'max_completion_tokens'.
+    The check is done by both URL hostname *and* model name because the
+    constraint is server-side on the model, not on the base URL.
     The Codex adapter translates max_tokens internally, so we use max_tokens
     for it as well.
     """
     custom_base = _current_custom_base_url()
     or_key = os.getenv("OPENROUTER_API_KEY")
-    # Use max_completion_tokens for direct OpenAI-compatible providers that reject
-    # max_tokens on newer GPT-4o/o-series/GPT-5-style models.
+    # Use max_completion_tokens for direct OpenAI endpoints *or* when the model
+    # name itself requires it (covers custom/proxy endpoints).
     if (not or_key
             and _read_nous_auth() is None
-            and base_url_hostname(custom_base) in {"api.openai.com", "api.githubcopilot.com"}):
+            and (base_url_hostname(custom_base) in {"api.openai.com", "api.githubcopilot.com"}
+                 or model_forces_max_completion_tokens(model))):
         return {"max_completion_tokens": value}
     return {"max_tokens": value}
 
@@ -3520,7 +3529,8 @@ def _build_call_kwargs(
 
     if max_tokens is not None:
         # Codex adapter handles max_tokens internally; OpenRouter/Nous use max_tokens.
-        # Direct OpenAI api.openai.com with newer models needs max_completion_tokens.
+        # Direct OpenAI api.openai.com or model families that enforce
+        # max_completion_tokens need that newer parameter.
         # ZAI vision models (glm-4v-flash, glm-4v-plus, etc.) reject max_tokens with
         # error code 1210 ("API 调用参数有误") on multimodal requests — skip it.
         _model_lower = (model or "").lower()
@@ -3532,7 +3542,8 @@ def _build_call_kwargs(
             pass  # ZAI vision models do not accept max_tokens
         elif provider == "custom":
             custom_base = base_url or _current_custom_base_url()
-            if base_url_hostname(custom_base) == "api.openai.com":
+            if (base_url_hostname(custom_base) == "api.openai.com"
+                    or model_forces_max_completion_tokens(model)):
                 kwargs["max_completion_tokens"] = max_tokens
             else:
                 kwargs["max_tokens"] = max_tokens
