@@ -7,7 +7,7 @@ tags: [delegation, cost, models, routing, auto-router]
 
 # Subagent Model Routing
 
-> **Last updated:** 030526 | **Source:** `~/.hermes/scripts/refresh_openrouter_models.py → WHITELISTS`
+> **Last updated:** 050526 | **Source:** `~/.hermes/scripts/refresh_openrouter_models.py → WHITELISTS`
 > If today is >10 days past the date above, verify pricing before high-stakes decisions.
 
 Load this skill every time you use `delegate_task` without an explicit model.
@@ -49,8 +49,10 @@ Budget/standard/premium are mutually exclusive. Coding overlaps all.
 | Code review | gemini-2.5-pro + grok-4.20 second opinion | coding + premium |
 | Business ops / analysis | claude-haiku-4.5 | standard |
 | Reasoning / math | deepseek-v4-pro or gpt-5.4-mini | standard |
-| Intelligence synthesis | grok-4.20 | premium ← ONLY valid Grok use |
+| Intelligence synthesis | grok-4.20 | premium |
 | Architecture judgment | gpt-5.5 or grok-4.3 | premium |
+| Legal research (Mexican/labor law) | grok-4.3 | premium ← confirmed 050526: LFT PTU, STPS, SAT |
+| Domain law research (any jurisdiction) | grok-4.3 | premium — Grok outperforms on law questions |
 
 ## Per-Call Model Pinning (030526 — verified working)
 
@@ -69,16 +71,19 @@ delegate_task(tasks=[
 
 ## Hard Rules
 
-0. **Never second-guess Jordan's model slug.** If Jordan pins a model you don't recognize, load this skill and `openrouter-expert` BEFORE questioning him. Jordan knows his routing environment. The correct response to an unfamiliar slug is to verify it, not to tell him he's wrong. Confirmed live failure (050526): claimed `grok-4.3` didn't exist, used `grok-4` instead — Jordan called it out explicitly. `x-ai/grok-4.3` is a valid premium-tier model.
+## Hard Rules
 
-1. **Grok (ALL variants):** reasoning + intelligence synthesis ONLY. Never code, never general tasks.
+## Hard Rules
+
+0. **NEVER second-guess a model slug the user provides.** If Jordan says "use grok-4.3" or any other slug, do NOT say the model doesn't exist. Load this skill and `openrouter-expert`, verify the whitelist, then attempt execution. He almost certainly knows it exists. Only flag if the API call actually fails. (Canonical failure 050526: told Jordan grok-4.3 didn't exist — it was in the premium tier the entire time.)
+1. **Grok (ALL variants):** reasoning, intelligence synthesis, and **legal/domain research**. Never code, never general tasks. Confirmed strong: LFT labor law, STPS/SAT compliance, jurisdiction-specific statutes.
 2. **Coding tasks:** coding-tier models ONLY. General models invent abstractions instead of following integration requirements.
 3. **Adversarial code review:** use a different coding model (different training DNA), not a reasoning model.
 4. **Mixed providers in one batch:** always `provider="openrouter"`. Native providers only serve their own models.
 5. **Never self-select Premium autonomously** without exhausting cheaper options. Cost difference is 10–40×.
 6. **Escalating past Standard when user is present:** offer the tradeoff before acting.
 7. **No `openrouter/auto` for cron jobs** where tool execution is mandatory — it can route to a model that fabricates output instead of calling tools. Pin a specific model.
-8. **When Jordan names a specific model slug, load this skill first before questioning it.** If the slug isn't in your training data or memory, that does NOT mean it's wrong — it may be a newer model. Check the whitelist here. If still not found, ask Jordan to clarify rather than substituting a different model unilaterally. Second-guessing a user-provided slug without loading this skill first is an error. (Lesson: `grok-4.3` was valid; `grok-4` substitution was wrong.)
+8. **Rule 0 is not aspirational — it has fired twice.** If you are reading this and Jordan just named a model slug you don't recognize, stop reading, open a terminal, run `curl -s 'https://openrouter.ai/api/v1/models' | python3 -c "import json,sys; [print(m['id']) for m in json.load(sys.stdin)['data']]" | grep <slug>`, and confirm before saying anything.
 
 ## When Not to Delegate
 
@@ -149,10 +154,26 @@ Every `delegate_task` result includes an `observability` field:
 
 If `override_mismatches` is non-empty → alert Jordan immediately. A model override was silently dropped and the task ran on the wrong model.
 
+## Aux Slot Routing (v0.13.0+)
+
+These are gateway-internal slots — not `delegate_task` params — but they follow the same routing logic and slug conventions.
+
+| Slot | Current model | Rationale |
+|---|---|---|
+| `triage_specifier` | `anthropic/claude-haiku-4.5` | Kanban task dispatch; judgment-lite routing decisions |
+| `curator` | `anthropic/claude-haiku-4.5` | Skill archive/prune; monitor for over-aggressive pruning — bump to `sonnet-4.6` if needed |
+| `vision` | `google/gemini-2.5-flash` | Powers `video_analyze` + screenshot analysis |
+
+**`triage_specifier` watch note (070526):** This is the model that reads an incoming Kanban task and decides which worker profile picks it up, what toolsets it gets, and how to scope it. Haiku is appropriate for structured routing decisions. If the first real Kanban board shows mis-dispatch (wrong worker, wrong toolset, wrong scope), bump to `anthropic/claude-sonnet-4.6` immediately — don't wait for a second failure.
+
 ## Known Limitations
 
 - No per-task `provider` in batches. Workaround: use `provider="openrouter"` for mixed batches — it serves all providers.
-- OpenRouter uses dot notation for slugs: `claude-haiku-4.5` not `claude-haiku-4-5`. Verify slugs via live API before writing any model ID into code, config, or cron.
+- OpenRouter uses dot notation for Anthropic slugs: `claude-haiku-4.5` not `claude-haiku-4-5`. Hyphens will silently fail or fall back to the main model. Always verify a new slug via live API before writing it into config, code, or cron — canonical verification command:
+  ```bash
+  curl -s 'https://openrouter.ai/api/v1/models' | python3 -c "import json,sys; [print(m['id']) for m in json.load(sys.stdin)['data']]" | grep <slug>
+  ```
+  Canonical failure (080526): attempted `anthropic/claude-haiku-4-5` (hyphen) — corrected to `anthropic/claude-haiku-4.5` (dot) after live check.
 
 ## Whitelist Maintenance
 
@@ -168,4 +189,4 @@ The refresh cron runs every Sunday 11 AM, delivers a read-only digest, and requi
 
 **Do not embed a `CRON_PROMPT_TEMPLATE` in the refresh script.** The live prompt lives in `jobs.json` (job `6d0271a4d5cb`). A template in the script is a diverging copy with no enforcement mechanism — it goes stale silently and misleads future agents reading the script. The script's job is data collection; the prompt belongs in the scheduler.
 
-> See `references/routing-rationale.md` for case studies, QA history, and operational notes.
+> See `references/routing-rationale.md` for case studies, QA history, whitelist change log, and slug verification protocol.
