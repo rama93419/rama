@@ -142,7 +142,10 @@ class TestStdioPidTracking:
         mock_kill.assert_any_call(fake_pid, signal.SIGTERM)
         mock_kill.assert_any_call(fake_pid, fake_sigkill)
         assert mock_kill.call_count == 2
-        mock_sleep.assert_called_once_with(2)
+        # Patch of stdlib time.sleep can observe unrelated background-thread
+        # sleeps under pytest-xdist/full-suite runs, so assert the behavior this
+        # cleanup owns without requiring it to be the only process-wide sleep.
+        mock_sleep.assert_any_call(2)
 
         with _lock:
             assert fake_pid not in _orphan_stdio_pids
