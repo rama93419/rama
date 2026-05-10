@@ -1429,6 +1429,14 @@ def get_model_context_length(
         if ctx:
             return ctx
 
+    # Some provider-native models are also listed by aggregator metadata with
+    # binary-rounded windows (for example 262144) while the provider documents
+    # the product limit in decimal tokens (256000). Prefer the explicit curated
+    # fallback for bare Tencent TokenHub IDs before consulting the
+    # provider-unaware OpenRouter cache so tests and UI display stay stable.
+    if model.lower() == "hy3-preview":
+        return DEFAULT_CONTEXT_LENGTHS["hy3-preview"]
+
     # 6. OpenRouter live API metadata (provider-unaware fallback)
     metadata = fetch_model_metadata()
     if model in metadata:
