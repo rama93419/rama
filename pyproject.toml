@@ -229,4 +229,4 @@ select = ["PLW1514"]
 "plugins/**" = ["PLW1514"]
 
 [tool.uv]
-exclude-newer = "7 days"
+# exclude-newer removed — uv requires an absolute ISO date, not a relative string like "7 days"
