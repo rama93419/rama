@@ -585,7 +585,8 @@ class ProcessRegistry:
             try:
                 if not _IS_WINDOWS:
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                        os.killpg(os.getpgid(proc.pid), sigkill)  # windows-footgun: ok
                     except (ProcessLookupError, PermissionError, OSError):
                         proc.kill()
                 else:
