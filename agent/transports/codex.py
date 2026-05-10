@@ -5,10 +5,13 @@ This transport owns format conversion and normalization — NOT client lifecycle
 streaming, or the _run_codex_stream() call path.
 """
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
+
+_logger = logging.getLogger(__name__)
 
 
 class ResponsesApiTransport(ProviderTransport):
@@ -53,7 +56,7 @@ class ResponsesApiTransport(ProviderTransport):
             base_url_hostname: str | None — hostname for backend detection
             is_github_responses: bool — Copilot/GitHub models backend
             is_codex_backend: bool — chatgpt.com/backend-api/codex
-            is_xai_responses: bool — xAI/Grok backend
+            is_xai_responses: bool — xAI/Grok backend (reasoning.effort gated per model)
             github_reasoning_extra: dict | None — Copilot reasoning params
         """
         from agent.codex_responses_adapter import (
@@ -106,14 +109,16 @@ class ResponsesApiTransport(ProviderTransport):
         if reasoning_enabled and is_xai_responses:
             from agent.model_metadata import grok_supports_reasoning_effort
 
-            kwargs["include"] = ["reasoning.encrypted_content"]
-            # xAI rejects `reasoning.effort` on grok-4 / grok-4-fast / grok-3
-            # / grok-code-fast / grok-4.20-0309-* with HTTP 400 even though
-            # those models reason natively. Only send the effort dial when
-            # the target model is on the allowlist; otherwise send no
-            # `reasoning` key at all and let the model reason on its own.
             if grok_supports_reasoning_effort(model):
+                kwargs["include"] = ["reasoning.encrypted_content"]
                 kwargs["reasoning"] = {"effort": reasoning_effort}
+            else:
+                _logger.debug(
+                    "xAI model %r does not accept reasoning.effort; "
+                    "dropping configured effort=%r and reasoning include",
+                    model,
+                    reasoning_effort,
+                )
         elif reasoning_enabled:
             if is_github_responses:
                 github_reasoning = params.get("github_reasoning_extra")
