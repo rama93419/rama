@@ -1001,6 +1001,40 @@ def save_job_output(job_id: str, output: str):
 # Skill reference rewriting (curator integration)
 # =============================================================================
 
+# Characters treated as part of a "skill name token" when detecting stale
+# prompt references. A match is only flagged if the skill name is NOT
+# bordered by one of these characters on either side, so 'legacy' won't
+# trip on 'my-legacy-skill' or 'legacy_v2'.
+_SKILL_NAME_BOUNDARY_CHARS = r"A-Za-z0-9_\-"
+
+
+def _find_prompt_skill_refs(prompt: str, names: set) -> Dict[str, int]:
+    """Return {name: occurrence_count} for skill names that appear as
+    standalone tokens inside ``prompt``.
+
+    Uses a custom word boundary that treats letters, digits, hyphen, and
+    underscore as continuation. Skill names like ``legacy-skill`` match
+    in ``Follow `legacy-skill` as the canonical spec.`` but not inside
+    ``my-legacy-skill-v2`` — keeping the warning conservative enough that
+    common prose words are unlikely to false-trigger.
+    """
+    if not prompt or not names:
+        return {}
+    found: Dict[str, int] = {}
+    for name in names:
+        if not name:
+            continue
+        pattern = (
+            rf"(?<![{_SKILL_NAME_BOUNDARY_CHARS}])"
+            + re.escape(name)
+            + rf"(?![{_SKILL_NAME_BOUNDARY_CHARS}])"
+        )
+        count = len(re.findall(pattern, prompt))
+        if count:
+            found[name] = count
+    return found
+
+
 def rewrite_skill_refs(
     consolidated: Optional[Dict[str, str]] = None,
     pruned: Optional[List[str]] = None,
@@ -1024,6 +1058,14 @@ def rewrite_skill_refs(
     - Ordering and other skills in the list are preserved.
     - The legacy ``skill`` field is realigned via ``_apply_skill_fields``.
 
+    Beyond the structured ``skills``/``skill`` fields the function also
+    scans each job's freeform ``prompt`` text for token-level mentions
+    of any consolidated or pruned skill name and surfaces them as
+    ``prompt_warnings``. Prompt text is **not** auto-rewritten — natural
+    language is too ambiguous to munge safely — but the warning lets a
+    human see that the prompt's narrative may no longer match the skill
+    list that just changed underneath it.
+
     Args:
         consolidated: mapping of ``old_skill_name -> umbrella_skill_name``.
         pruned: list of skill names that were archived with no forwarding
@@ -1040,10 +1082,15 @@ def rewrite_skill_refs(
                     "after": [...],
                     "mapped": {"old": "new", ...},
                     "dropped": ["old", ...],
+                    "prompt_warnings": [
+                        {"name": "old", "target": "umbrella", "count": 2},
+                        {"name": "stale", "target": None, "count": 1},
+                    ],
                 },
                 ...
             ],
-            "jobs_updated": N,
+            "jobs_updated": N,           # structural changes
+            "prompt_warning_jobs": K,    # jobs with stale prompt mentions
             "jobs_scanned": M,
         }
 
@@ -1058,17 +1105,24 @@ def rewrite_skill_refs(
     pruned_set -= set(consolidated.keys())
 
     if not consolidated and not pruned_set:
-        return {"rewrites": [], "jobs_updated": 0, "jobs_scanned": 0}
+        return {
+            "rewrites": [],
+            "jobs_updated": 0,
+            "prompt_warning_jobs": 0,
+            "jobs_scanned": 0,
+        }
+
+    all_stale_names: set = set(consolidated.keys()) | pruned_set
 
     with _jobs_file_lock:
         jobs = load_jobs()
         rewrites: List[Dict[str, Any]] = []
         changed = False
+        structural_updates = 0
+        prompt_warning_jobs = 0
 
         for job in jobs:
             skills_before = _normalize_skill_list(job.get("skill"), job.get("skills"))
-            if not skills_before:
-                continue
 
             mapped: Dict[str, str] = {}
             dropped: List[str] = []
@@ -1086,30 +1140,61 @@ def rewrite_skill_refs(
                     if name not in new_skills:
                         new_skills.append(name)
 
-            if not mapped and not dropped:
+            structural_change = bool(mapped or dropped)
+
+            prompt_text = job.get("prompt")
+            if not isinstance(prompt_text, str):
+                prompt_text = ""
+            refs = _find_prompt_skill_refs(prompt_text, all_stale_names)
+            prompt_warnings: List[Dict[str, Any]] = []
+            for ref_name in sorted(refs.keys()):
+                target = consolidated.get(ref_name) or None
+                prompt_warnings.append({
+                    "name": ref_name,
+                    "target": target,
+                    "count": refs[ref_name],
+                })
+
+            if not structural_change and not prompt_warnings:
                 continue
 
-            job["skills"] = new_skills
-            job["skill"] = new_skills[0] if new_skills else None
-            changed = True
+            if structural_change:
+                job["skills"] = new_skills
+                job["skill"] = new_skills[0] if new_skills else None
+                changed = True
+                structural_updates += 1
+                after_list = list(new_skills)
+            else:
+                after_list = list(skills_before)
+
+            if prompt_warnings:
+                prompt_warning_jobs += 1
 
             rewrites.append({
                 "job_id": job.get("id"),
                 "job_name": job.get("name") or job.get("id"),
                 "before": list(skills_before),
-                "after": list(new_skills),
+                "after": after_list,
                 "mapped": mapped,
                 "dropped": dropped,
+                "prompt_warnings": prompt_warnings,
             })
 
         if changed:
             save_jobs(jobs)
             logger.info(
-                "Curator rewrote skill references in %d cron job(s)", len(rewrites)
+                "Curator rewrote skill references in %d cron job(s)", structural_updates
+            )
+        if prompt_warning_jobs:
+            logger.warning(
+                "Curator detected stale skill references in the prompt text of "
+                "%d cron job(s); see cron rewrite report",
+                prompt_warning_jobs,
             )
 
         return {
             "rewrites": rewrites,
-            "jobs_updated": len(rewrites),
+            "jobs_updated": structural_updates,
+            "prompt_warning_jobs": prompt_warning_jobs,
             "jobs_scanned": len(jobs),
         }
