@@ -583,9 +583,11 @@ class ProcessRegistry:
             # descendants spawned via setsid) before re-raising so they do not
             # leak as untracked background processes.
             try:
-                if not _IS_WINDOWS:
+                kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
+                killpg = getattr(os, "killpg", None)
+                if not _IS_WINDOWS and killpg is not None:
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        killpg(os.getpgid(proc.pid), kill_signal)
                     except (ProcessLookupError, PermissionError, OSError):
                         proc.kill()
                 else:
