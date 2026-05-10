@@ -1038,6 +1038,12 @@ class TestCompletion:
         script = generate_zsh_completion()
         assert "_hermes" in script
 
+    def test_zsh_completion_uses_compdef_not_direct_call(self):
+        """Regression test for #6122: _hermes "$@" crashes outside completion context."""
+        script = generate_zsh_completion()
+        assert 'compdef _hermes hermes' in script
+        assert '_hermes "$@"' not in script
+
 
 # ===================================================================
 # TestGetProfilesRoot / TestGetDefaultHermesHome (internal helpers)
