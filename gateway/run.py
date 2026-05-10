@@ -300,6 +300,28 @@ def _last_transcript_timestamp(history: Optional[List[Dict[str, Any]]]) -> Any:
     return None
 
 
+def _filtered_history_count(history: list) -> int:
+    """Count history entries that would actually be passed to the agent.
+
+    Excludes ``session_meta`` and ``system`` rows (tool definitions, session
+    metadata, system injections) that are stripped by ``_run_agent`` before
+    being sent to the LLM.  Using ``len(history)`` instead causes an off-by-N
+    when these entries exist, leading to silent message retrieval failures
+    and suppressed final delivery.  (Fixes #21611)
+    """
+    if not history:
+        return 0
+    count = 0
+    for msg in history:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role in ("session_meta", "system"):
+            continue
+        count += 1
+    return count
+
+
 # ---------------------------------------------------------------------------
 # SSL certificate auto-detection for NixOS and other non-standard systems.
 # Must run BEFORE any HTTP library (discord, aiohttp, etc.) is imported.
@@ -2597,19 +2619,20 @@ class GatewayRunner:
                 pass
 
         status_detail = f" ({', '.join(status_parts)})" if status_parts else ""
+        system_prefix = "[System] "
         if is_steer_mode:
             message = (
-                f"⏩ Steered into current run{status_detail}. "
+                f"{system_prefix}⏩ Steered into current run{status_detail}. "
                 f"Your message arrives after the next tool call."
             )
         elif is_queue_mode:
             message = (
-                f"⏳ Queued for the next turn{status_detail}. "
+                f"{system_prefix}⏳ Queued for the next turn{status_detail}. "
                 f"I'll respond once the current task finishes."
             )
         else:
             message = (
-                f"⚡ Interrupting current task{status_detail}. "
+                f"{system_prefix}⚡ Interrupting current task{status_detail}. "
                 f"I'll respond to your message shortly."
             )
 
@@ -7228,7 +7251,7 @@ class GatewayRunner:
             # Normalize empty responses: surface errors, partial failures, and
             # the case where agent did work but returned no text. Fix for #18765.
             response = _normalize_empty_agent_response(
-                agent_result, response, history_len=len(history),
+                agent_result, response, history_len=_filtered_history_count(history),
             )
 
             # If the agent's session_id changed during compression, update
@@ -7427,7 +7450,7 @@ class GatewayRunner:
                     {"role": "user", "content": message_text, "timestamp": ts},
                 )
             else:
-                history_len = agent_result.get("history_offset", len(history))
+                history_len = agent_result.get("history_offset", _filtered_history_count(history))
                 new_messages = agent_messages[history_len:] if len(agent_messages) > history_len else []
 
                 # If no new messages found (edge case), fall back to simple user/assistant
@@ -13627,7 +13650,7 @@ class GatewayRunner:
                                 "messages": [],
                                 "api_calls": 0,
                                 "tools": [],
-                                "history_offset": len(history),
+                                "history_offset": _filtered_history_count(history),
                                 "session_id": session_id,
                                 "response_previewed": False,
                             }
@@ -13691,7 +13714,7 @@ class GatewayRunner:
                 "messages": [],
                 "api_calls": 0,
                 "tools": [],
-                "history_offset": len(history),
+                "history_offset": _filtered_history_count(history),
                 "session_id": session_id,
                 "response_previewed": False,
             }
@@ -13708,7 +13731,7 @@ class GatewayRunner:
             ],
             "api_calls": 1,
             "tools": [],
-            "history_offset": len(history),
+            "history_offset": _filtered_history_count(history),
             "session_id": session_id,
             "response_previewed": _stream_consumer is not None and bool(full_response),
         }
