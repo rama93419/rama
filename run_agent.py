@@ -1100,6 +1100,7 @@ class AIAgent:
         chat_name: str = None,
         chat_type: str = None,
         thread_id: str = None,
+        chat_topic: str = None,
         gateway_session_key: str = None,
         skip_context_files: bool = False,
         load_soul_identity: bool = False,
@@ -1182,6 +1183,7 @@ class AIAgent:
         self._chat_name = chat_name
         self._chat_type = chat_type
         self._thread_id = thread_id
+        self._chat_topic = chat_topic
         self._gateway_session_key = gateway_session_key  # Stable per-chat key (e.g. agent:main:telegram:dm:123)
         # Pluggable print function — CLI replaces this with _cprint so that
         # raw ANSI status lines are routed through prompt_toolkit's renderer
@@ -1949,6 +1951,8 @@ class AIAgent:
                             _init_kwargs["chat_type"] = self._chat_type
                         if self._thread_id:
                             _init_kwargs["thread_id"] = self._thread_id
+                        if self._chat_topic:
+                            _init_kwargs["chat_topic"] = self._chat_topic
                         # Thread gateway session key for stable per-chat Honcho session isolation
                         if self._gateway_session_key:
                             _init_kwargs["gateway_session_key"] = self._gateway_session_key
