@@ -376,7 +376,12 @@ _ensure_ssl_certs()
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Resolve Hermes home directory (respects HERMES_HOME override)
-from hermes_constants import get_hermes_home
+from hermes_constants import (
+    get_hermes_home,
+    hermes_home_context,
+    reset_hermes_home_override,
+    set_hermes_home_override,
+)
 from utils import atomic_json_write, atomic_yaml_write, base_url_host_matches, is_truthy_value
 _hermes_home = get_hermes_home()
 
@@ -630,6 +635,7 @@ from gateway.config import (
     load_gateway_config,
 )
 from gateway.session import (
+    _PROFILE_ID_RE,
     SessionStore,
     SessionSource,
     SessionContext,
@@ -645,7 +651,9 @@ from gateway.platforms.base import (
     MessageEvent,
     MessageType,
     _reply_anchor_for_event,
+    _thread_metadata_for_source as _base_thread_metadata_for_source,
     merge_pending_message_event,
+    resolve_topic_profile,
 )
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -671,7 +679,18 @@ logger = logging.getLogger(__name__)
 _AGENT_PENDING_SENTINEL = object()
 
 
-def _resolve_runtime_agent_kwargs() -> dict:
+class TopicProfileRoutingError(RuntimeError):
+    """Raised when a routed topic profile cannot be safely resolved."""
+
+
+def _env_get(runtime_env: Optional[dict], key: str, default: str = "") -> str:
+    if runtime_env is None:
+        return os.getenv(key, default)
+    value = runtime_env.get(key, default)
+    return "" if value is None else str(value)
+
+
+def _resolve_runtime_agent_kwargs(runtime_env: Optional[dict] = None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
 
     If the primary provider fails with an authentication error, attempt to
@@ -686,13 +705,14 @@ def _resolve_runtime_agent_kwargs() -> dict:
 
     try:
         runtime = resolve_runtime_provider(
-            requested=os.getenv("HERMES_INFERENCE_PROVIDER"),
+            requested=_env_get(runtime_env, "HERMES_INFERENCE_PROVIDER"),
+            env=runtime_env,
         )
     except AuthError as auth_exc:
         # Primary provider auth failed (expired token, revoked key, etc.).
         # Try the fallback provider chain before raising.
         logger.warning("Primary provider auth failed: %s — trying fallback", auth_exc)
-        fb_config = _try_resolve_fallback_provider()
+        fb_config = _try_resolve_fallback_provider(runtime_env=runtime_env)
         if fb_config is not None:
             return fb_config
         raise RuntimeError(format_runtime_provider_error(auth_exc)) from auth_exc
@@ -710,12 +730,14 @@ def _resolve_runtime_agent_kwargs() -> dict:
     }
 
 
-def _try_resolve_fallback_provider() -> dict | None:
+def _try_resolve_fallback_provider(runtime_env: Optional[dict] = None) -> dict | None:
     """Attempt to resolve credentials from the fallback_model/fallback_providers config."""
     from hermes_cli.runtime_provider import resolve_runtime_provider
     try:
         import yaml as _y
-        cfg_path = _hermes_home / "config.yaml"
+        cfg_path = get_hermes_home() / "config.yaml"
+        if not cfg_path.exists() and runtime_env is None:
+            cfg_path = _hermes_home / "config.yaml"
         if not cfg_path.exists():
             return None
         with open(cfg_path, encoding="utf-8") as _f:
@@ -733,6 +755,7 @@ def _try_resolve_fallback_provider() -> dict | None:
                     requested=entry.get("provider"),
                     explicit_base_url=entry.get("base_url"),
                     explicit_api_key=entry.get("api_key"),
+                    env=runtime_env,
                 )
                 logger.info(
                     "Fallback provider resolved: %s model=%s",
@@ -933,6 +956,50 @@ def _platform_config_key(platform: "Platform") -> str:
     return "cli" if platform == Platform.LOCAL else platform.value
 
 
+def _enabled_mcp_server_names(config: dict | None) -> set[str]:
+    servers = (config or {}).get("mcp_servers")
+    if not isinstance(servers, dict):
+        return set()
+    enabled: set[str] = set()
+    for name, server_cfg in servers.items():
+        if isinstance(server_cfg, dict) and server_cfg.get("enabled") is False:
+            continue
+        enabled.add(str(name))
+    return enabled
+
+
+def _has_explicit_platform_toolsets(config: dict | None, platform_key: str) -> bool:
+    toolsets = (config or {}).get("platform_toolsets")
+    return isinstance(toolsets, dict) and platform_key in toolsets
+
+
+def _topic_profile_tool_isolation_notice(
+    gateway_config: dict | None,
+    profile_config: dict | None,
+    platform_key: str,
+) -> Optional[str]:
+    """Return a diagnostic when gateway-only tool config will not be inherited."""
+    reasons: list[str] = []
+    if (
+        _has_explicit_platform_toolsets(gateway_config, platform_key)
+        and not _has_explicit_platform_toolsets(profile_config, platform_key)
+    ):
+        reasons.append(f"platform_toolsets.{platform_key}")
+
+    gateway_mcp = _enabled_mcp_server_names(gateway_config)
+    profile_mcp = _enabled_mcp_server_names(profile_config)
+    if gateway_mcp and not profile_mcp:
+        reasons.append("mcp_servers")
+
+    if not reasons:
+        return None
+    return (
+        "Routed profile tool isolation: gateway "
+        f"{', '.join(reasons)} config is not inherited by the routed profile. "
+        "Declare required toolsets or MCP servers in the profile config."
+    )
+
+
 def _teams_pipeline_plugin_enabled() -> bool:
     """Return True when the standalone Teams pipeline plugin is enabled."""
     config = _load_gateway_config()
@@ -942,14 +1009,15 @@ def _teams_pipeline_plugin_enabled() -> bool:
     return "teams_pipeline" in enabled or "teams-pipeline" in enabled
 
 
-def _load_gateway_config() -> dict:
+def _load_gateway_config(hermes_home: Path | None = None) -> dict:
     """Load and parse ~/.hermes/config.yaml, returning {} on any error.
 
-    Uses the module-level ``_hermes_home`` (so tests that monkeypatch it
-    still see their fixture) and shares the mtime-keyed raw-yaml cache
-    from ``hermes_cli.config.read_raw_config`` when the paths match.
+    Uses the active ``get_hermes_home()`` value so topic-routed profile
+    contexts can read their own config while the gateway process stays in
+    its original home.
     """
-    config_path = _hermes_home / 'config.yaml'
+    active_home = hermes_home or get_hermes_home()
+    config_path = active_home / 'config.yaml'
     try:
         from hermes_cli.config import get_config_path, read_raw_config
         # Fast path: if _hermes_home agrees with the canonical config
@@ -1018,7 +1086,7 @@ def _parse_session_key(session_key: str) -> "dict | None":
     """Parse a session key into its component parts.
 
     Session keys follow the format
-    ``agent:main:{platform}:{chat_type}:{chat_id}[:{extra}...]``.
+    ``agent:{profile}:{platform}:{chat_type}:{chat_id}[:{extra}...]``.
     Returns a dict with ``platform``, ``chat_type``, ``chat_id``, and
     optionally ``thread_id`` keys, or None if the key doesn't match.
 
@@ -1028,8 +1096,9 @@ def _parse_session_key(session_key: str) -> "dict | None":
     thread_id, so we leave ``thread_id`` out to avoid mis-routing.
     """
     parts = session_key.split(":")
-    if len(parts) >= 5 and parts[0] == "agent" and parts[1] == "main":
+    if len(parts) >= 5 and parts[0] == "agent" and _PROFILE_ID_RE.match(parts[1]):
         result = {
+            "agent_profile": parts[1],
             "platform": parts[2],
             "chat_type": parts[3],
             "chat_id": parts[4],
@@ -1564,6 +1633,64 @@ class GatewayRunner:
                 if mode in ("voice_only", "all") and key.startswith(prefix)
             )
 
+    def _hydrate_topic_profile_for_event(self, event: MessageEvent) -> None:
+        """Hydrate routed Telegram topic profile data before session-key use."""
+        source = getattr(event, "source", None)
+        if source is None:
+            return
+
+        BasePlatformAdapter._copy_event_profile_to_source(event)
+        if getattr(source, "agent_profile", None):
+            return
+        if source.platform != Platform.TELEGRAM:
+            return
+
+        config = getattr(self, "config", None)
+        try:
+            platform_cfg = config.platforms.get(Platform.TELEGRAM) if config else None
+        except Exception:
+            platform_cfg = None
+        if not platform_cfg:
+            return
+
+        extra = getattr(platform_cfg, "extra", None) or {}
+        if not isinstance(extra, dict) or not extra.get("topic_profiles"):
+            return
+
+        chat_id = str(getattr(source, "chat_id", "") or "").strip()
+        if not chat_id:
+            return
+
+        thread_id = getattr(source, "thread_id", None)
+        thread_id_s = str(thread_id).strip() if thread_id is not None else None
+        if not thread_id_s:
+            raw_message = getattr(event, "raw_message", None)
+            raw_thread_id = getattr(raw_message, "message_thread_id", None)
+            if raw_thread_id is not None:
+                thread_id_s = str(raw_thread_id)
+            else:
+                raw_chat = getattr(raw_message, "chat", None)
+                if (
+                    getattr(source, "chat_type", None) == "group"
+                    and getattr(raw_chat, "is_forum", False)
+                ):
+                    thread_id_s = "1"
+            if thread_id_s:
+                source.thread_id = thread_id_s
+
+        route = resolve_topic_profile(extra, chat_id, thread_id_s)
+        if not route:
+            return
+
+        profile = route.get("profile")
+        home = route.get("profile_home")
+        if profile and not getattr(source, "agent_profile", None):
+            source.agent_profile = profile
+            event.agent_profile = getattr(event, "agent_profile", None) or profile
+        if home and not getattr(source, "agent_hermes_home", None):
+            source.agent_hermes_home = home
+            event.agent_hermes_home = getattr(event, "agent_hermes_home", None) or home
+
     async def _safe_adapter_disconnect(self, adapter, platform) -> None:
         """Call adapter.disconnect() defensively, swallowing any error.
 
@@ -1666,7 +1793,109 @@ class GatewayRunner:
             source,
             group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
+            profile=getattr(source, "agent_profile", None),
         )
+
+    def _profile_home_for_source(self, source: SessionSource) -> Optional[Path]:
+        profile = str(getattr(source, "agent_profile", None) or "").strip()
+        if not profile or profile == "default":
+            return None
+        try:
+            from hermes_cli.profiles import get_profile_dir, profile_exists, validate_profile_name
+            validate_profile_name(profile)
+        except Exception as exc:
+            raise TopicProfileRoutingError(
+                f"Invalid routed Hermes profile name: {profile!r}"
+            ) from exc
+
+        explicit = getattr(source, "agent_hermes_home", None)
+        if explicit:
+            safe_root = None
+            try:
+                platform_cfg = self.config.platforms.get(source.platform)
+                if platform_cfg:
+                    safe_root_raw = platform_cfg.extra.get("topic_profiles_safe_root")
+                    if safe_root_raw:
+                        safe_root = Path(str(safe_root_raw)).expanduser()
+                        if not safe_root.is_absolute():
+                            safe_root = get_hermes_home() / safe_root
+                        safe_root = safe_root.resolve(strict=False)
+            except Exception:
+                safe_root = None
+
+            if safe_root is None:
+                raise TopicProfileRoutingError(
+                    "Explicit routed profile_home requires "
+                    "telegram.topic_profiles_safe_root"
+                )
+            if safe_root == (Path.home() / ".hermes").resolve(strict=False):
+                raise TopicProfileRoutingError(
+                    "telegram.topic_profiles_safe_root must not be ~/.hermes"
+                )
+            explicit_path = Path(str(explicit)).expanduser()
+            if not explicit_path.is_absolute():
+                explicit_path = safe_root / explicit_path
+            if explicit_path.is_symlink():
+                raise TopicProfileRoutingError(
+                    f"Unsafe routed profile_home for {profile}: symlinks are not allowed"
+                )
+            try:
+                resolved = explicit_path.resolve(strict=False)
+                resolved.relative_to(safe_root)
+            except Exception as exc:
+                raise TopicProfileRoutingError(
+                    f"Unsafe routed profile_home for {profile}: path must stay inside "
+                    "topic_profiles_safe_root"
+                ) from exc
+            if resolved == (Path.home() / ".hermes").resolve(strict=False):
+                raise TopicProfileRoutingError(
+                    f"Unsafe routed profile_home for {profile}: ~/.hermes is forbidden"
+                )
+            if not resolved.is_dir():
+                raise TopicProfileRoutingError(
+                    f"Routed Hermes profile home does not exist for {profile}: {resolved}"
+                )
+            return resolved
+
+        if not profile_exists(profile):
+            raise TopicProfileRoutingError(
+                f"Routed Hermes profile does not exist: {profile!r}. "
+                "Create it with `hermes profile create` or configure a safe profile_home."
+            )
+
+        return get_profile_dir(profile)
+
+    def _session_store_for_source(self, source: SessionSource):
+        profile_home = self._profile_home_for_source(source)
+        if profile_home is None:
+            return self.session_store
+        cache = getattr(self, "_profile_session_stores", None)
+        if cache is None:
+            self._profile_session_stores = {}
+            cache = self._profile_session_stores
+        key = str(profile_home)
+        if key not in cache:
+            with hermes_home_context(profile_home):
+                cache[key] = SessionStore(profile_home / "sessions", self.config)
+        return cache[key]
+
+    def _session_db_for_source(self, source: SessionSource):
+        """Return the SQLite SessionDB associated with the source's active store."""
+        try:
+            store = self._session_store_for_source(source)
+            db = getattr(store, "_db", None)
+            if db is not None:
+                return db
+        except Exception:
+            pass
+        return getattr(self, "_session_db", None)
+
+    def _set_command_hermes_home_for_source(self, source: SessionSource):
+        """Install the routed profile HERMES_HOME for gateway-handled commands."""
+        profile_home = self._profile_home_for_source(source)
+        if profile_home is None:
+            return None
+        return set_hermes_home_override(profile_home)
 
     def _telegram_topic_mode_enabled(self, source: SessionSource) -> bool:
         """Return whether Telegram DM topic mode is active for this chat."""
@@ -1786,6 +2015,7 @@ class GatewayRunner:
         source: Optional[SessionSource] = None,
         session_key: Optional[str] = None,
         user_config: Optional[dict] = None,
+        runtime_env: Optional[dict] = None,
     ) -> tuple[str, dict]:
         """Resolve model/runtime for a session, honoring session-scoped /model overrides.
 
@@ -1799,6 +2029,18 @@ class GatewayRunner:
                 resolved_session_key = self._session_key_for_source(source)
             except Exception:
                 resolved_session_key = None
+
+        if runtime_env is None and source is not None and getattr(source, "agent_profile", None):
+            try:
+                profile_home = self._profile_home_for_source(source)
+                if profile_home is not None:
+                    from hermes_cli.env_loader import read_hermes_dotenv_values
+                    runtime_env = read_hermes_dotenv_values(hermes_home=profile_home)
+            except TopicProfileRoutingError:
+                raise
+            except Exception as exc:
+                logger.debug("Could not read routed profile runtime env: %s", exc)
+                runtime_env = {}
 
         model = _resolve_gateway_model(user_config)
         override = self._session_model_overrides.get(resolved_session_key) if resolved_session_key else None
@@ -1830,7 +2072,7 @@ class GatewayRunner:
                 list(self._session_model_overrides.keys())[:5] if self._session_model_overrides else "[]",
             )
 
-        runtime_kwargs = _resolve_runtime_agent_kwargs()
+        runtime_kwargs = _resolve_runtime_agent_kwargs(runtime_env=runtime_env)
         runtime_model = runtime_kwargs.pop("model", None)
         if runtime_model:
             logger.info(
@@ -2148,21 +2390,30 @@ class GatewayRunner:
             pass
 
     @staticmethod
-    def _load_prefill_messages() -> List[Dict[str, Any]]:
+    def _load_prefill_messages(
+        *,
+        config: Optional[dict] = None,
+        hermes_home: Optional[Path] = None,
+        include_env: bool = True,
+    ) -> List[Dict[str, Any]]:
         """Load ephemeral prefill messages from config or env var.
         
-        Checks HERMES_PREFILL_MESSAGES_FILE env var first, then falls back to
-        the prefill_messages_file key in ~/.hermes/config.yaml.
-        Relative paths are resolved from ~/.hermes/.
+        Checks HERMES_PREFILL_MESSAGES_FILE env var first when ``include_env``
+        is true, then falls back to the prefill_messages_file key in the active
+        profile's config. Relative paths are resolved from that profile home.
         """
-        file_path = os.getenv("HERMES_PREFILL_MESSAGES_FILE", "")
+        base_home = Path(hermes_home) if hermes_home is not None else _hermes_home
+        file_path = os.getenv("HERMES_PREFILL_MESSAGES_FILE", "") if include_env else ""
         if not file_path:
             try:
-                import yaml as _y
-                cfg_path = _hermes_home / "config.yaml"
-                if cfg_path.exists():
-                    with open(cfg_path, encoding="utf-8") as _f:
-                        cfg = _y.safe_load(_f) or {}
+                cfg = config
+                if cfg is None:
+                    import yaml as _y
+                    cfg_path = base_home / "config.yaml"
+                    if cfg_path.exists():
+                        with open(cfg_path, encoding="utf-8") as _f:
+                            cfg = _y.safe_load(_f) or {}
+                if isinstance(cfg, dict):
                     file_path = cfg.get("prefill_messages_file", "")
             except Exception:
                 pass
@@ -2170,7 +2421,7 @@ class GatewayRunner:
             return []
         path = Path(file_path).expanduser()
         if not path.is_absolute():
-            path = _hermes_home / path
+            path = base_home / path
         if not path.exists():
             logger.warning("Prefill messages file not found: %s", path)
             return []
@@ -2186,28 +2437,42 @@ class GatewayRunner:
             return []
 
     @staticmethod
-    def _load_ephemeral_system_prompt() -> str:
+    def _load_ephemeral_system_prompt(
+        *,
+        config: Optional[dict] = None,
+        hermes_home: Optional[Path] = None,
+        include_env: bool = True,
+    ) -> str:
         """Load ephemeral system prompt from config or env var.
         
-        Checks HERMES_EPHEMERAL_SYSTEM_PROMPT env var first, then falls back to
-        agent.system_prompt in ~/.hermes/config.yaml.
+        Checks HERMES_EPHEMERAL_SYSTEM_PROMPT env var first when ``include_env``
+        is true, then falls back to agent.system_prompt in the active profile's
+        config.
         """
-        prompt = os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "")
+        prompt = os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "") if include_env else ""
         if prompt:
             return prompt
         try:
-            import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
-            if cfg_path.exists():
-                with open(cfg_path, encoding="utf-8") as _f:
-                    cfg = _y.safe_load(_f) or {}
+            cfg = config
+            if cfg is None:
+                import yaml as _y
+                base_home = Path(hermes_home) if hermes_home is not None else _hermes_home
+                cfg_path = base_home / "config.yaml"
+                if cfg_path.exists():
+                    with open(cfg_path, encoding="utf-8") as _f:
+                        cfg = _y.safe_load(_f) or {}
+            if isinstance(cfg, dict):
                 return (cfg_get(cfg, "agent", "system_prompt", default="") or "").strip()
         except Exception:
             pass
         return ""
 
     @staticmethod
-    def _load_reasoning_config() -> dict | None:
+    def _load_reasoning_config(
+        *,
+        config: Optional[dict] = None,
+        hermes_home: Optional[Path] = None,
+    ) -> dict | None:
         """Load reasoning effort from config.yaml.
 
         Reads agent.reasoning_effort from config.yaml. Valid: "none",
@@ -2217,11 +2482,15 @@ class GatewayRunner:
         from hermes_constants import parse_reasoning_effort
         effort = ""
         try:
-            import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
-            if cfg_path.exists():
-                with open(cfg_path, encoding="utf-8") as _f:
-                    cfg = _y.safe_load(_f) or {}
+            cfg = config
+            if cfg is None:
+                import yaml as _y
+                base_home = Path(hermes_home) if hermes_home is not None else _hermes_home
+                cfg_path = base_home / "config.yaml"
+                if cfg_path.exists():
+                    with open(cfg_path, encoding="utf-8") as _f:
+                        cfg = _y.safe_load(_f) or {}
+            if isinstance(cfg, dict):
                 effort = str(cfg_get(cfg, "agent", "reasoning_effort", default="") or "").strip()
         except Exception:
             pass
@@ -2261,6 +2530,8 @@ class GatewayRunner:
         *,
         source: Optional[SessionSource] = None,
         session_key: Optional[str] = None,
+        user_config: Optional[dict] = None,
+        hermes_home: Optional[Path] = None,
     ) -> dict | None:
         """Resolve reasoning effort for a session, honoring session overrides."""
         resolved_session_key = session_key
@@ -2273,7 +2544,7 @@ class GatewayRunner:
         overrides = getattr(self, "_session_reasoning_overrides", {}) or {}
         if resolved_session_key and resolved_session_key in overrides:
             return overrides[resolved_session_key]
-        return self._load_reasoning_config()
+        return self._load_reasoning_config(config=user_config, hermes_home=hermes_home)
 
     def _set_session_reasoning_override(
         self,
@@ -2291,7 +2562,11 @@ class GatewayRunner:
             self._session_reasoning_overrides[session_key] = dict(reasoning_config)
 
     @staticmethod
-    def _load_service_tier() -> str | None:
+    def _load_service_tier(
+        *,
+        config: Optional[dict] = None,
+        hermes_home: Optional[Path] = None,
+    ) -> str | None:
         """Load Priority Processing setting from config.yaml.
 
         Reads agent.service_tier from config.yaml. Accepted values mirror the CLI:
@@ -2300,11 +2575,15 @@ class GatewayRunner:
         """
         raw = ""
         try:
-            import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
-            if cfg_path.exists():
-                with open(cfg_path, encoding="utf-8") as _f:
-                    cfg = _y.safe_load(_f) or {}
+            cfg = config
+            if cfg is None:
+                import yaml as _y
+                base_home = Path(hermes_home) if hermes_home is not None else _hermes_home
+                cfg_path = base_home / "config.yaml"
+                if cfg_path.exists():
+                    with open(cfg_path, encoding="utf-8") as _f:
+                        cfg = _y.safe_load(_f) or {}
+            if isinstance(cfg, dict):
                 raw = str(cfg_get(cfg, "agent", "service_tier", default="") or "").strip()
         except Exception:
             pass
@@ -2416,14 +2695,22 @@ class GatewayRunner:
         return mode
 
     @staticmethod
-    def _load_provider_routing() -> dict:
+    def _load_provider_routing(
+        *,
+        config: Optional[dict] = None,
+        hermes_home: Optional[Path] = None,
+    ) -> dict:
         """Load OpenRouter provider routing preferences from config.yaml."""
         try:
-            import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
-            if cfg_path.exists():
-                with open(cfg_path, encoding="utf-8") as _f:
-                    cfg = _y.safe_load(_f) or {}
+            cfg = config
+            if cfg is None:
+                import yaml as _y
+                base_home = Path(hermes_home) if hermes_home is not None else _hermes_home
+                cfg_path = base_home / "config.yaml"
+                if cfg_path.exists():
+                    with open(cfg_path, encoding="utf-8") as _f:
+                        cfg = _y.safe_load(_f) or {}
+            if isinstance(cfg, dict):
                 return cfg.get("provider_routing", {}) or {}
         except Exception:
             pass
@@ -3430,6 +3717,8 @@ class GatewayRunner:
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+            if hasattr(adapter, "set_topic_profile_route_resolver"):
+                adapter.set_topic_profile_route_resolver(self._hydrate_topic_profile_for_event)
             
             # Try to connect
             logger.info("Connecting to %s...", platform.value)
@@ -4373,6 +4662,8 @@ class GatewayRunner:
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+                    if hasattr(adapter, "set_topic_profile_route_resolver"):
+                        adapter.set_topic_profile_route_resolver(self._hydrate_topic_profile_for_event)
 
                     success = await self._connect_adapter_with_timeout(adapter, platform)
                     if success:
@@ -5233,6 +5524,8 @@ class GatewayRunner:
         6. Run agent conversation
         7. Return response
         """
+        source = event.source
+        self._hydrate_topic_profile_for_event(event)
         source = event.source
 
         # Internal events (e.g. background-process completion notifications)
@@ -6200,7 +6493,8 @@ class GatewayRunner:
                 # on error. Let the user drive the next turn.
                 if _final_text.strip():
                     try:
-                        session_entry = self.session_store.get_or_create_session(source)
+                        session_store = self._session_store_for_source(source)
+                        session_entry = session_store.get_or_create_session(source)
                     except Exception:
                         session_entry = None
                     if session_entry is not None:
@@ -6474,17 +6768,34 @@ class GatewayRunner:
 
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
+        _session_env_tokens = []
+        self._hydrate_topic_profile_for_event(event)
+        source = event.source
+        try:
+            _profile_home = self._profile_home_for_source(source)
+        except TopicProfileRoutingError as exc:
+            logger.error("Topic profile routing failed closed: %s", exc)
+            return f"⚠️ Topic profile routing failed: {exc}"
+        _profile_home_token = (
+            set_hermes_home_override(_profile_home)
+            if _profile_home is not None
+            else None
+        )
+        session_store = self._session_store_for_source(source)
+        session_db = getattr(session_store, "_db", None)
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         _msg_preview = (event.text or "")[:80].replace("\n", " ")
         logger.info(
-            "inbound message: platform=%s user=%s chat=%s msg=%r",
+            "inbound message: platform=%s user=%s chat=%s profile=%s msg=%r",
             _platform_name, source.user_name or source.user_id or "unknown",
-            source.chat_id or "unknown", _msg_preview,
+            source.chat_id or "unknown",
+            getattr(source, "agent_profile", None) or "main",
+            _msg_preview,
         )
 
         # Get or create session
-        session_entry = self.session_store.get_or_create_session(source)
+        session_entry = session_store.get_or_create_session(source)
         session_key = session_entry.session_key
         self._cache_session_source(session_key, source)
         if self._is_telegram_topic_lane(source):
@@ -6504,7 +6815,7 @@ class GatewayRunner:
                     # lane session is ended cleanly. Mutating session_entry in
                     # place here created a split-brain state where the JSON
                     # index pointed at one id but code downstream used another.
-                    switched = self.session_store.switch_session(session_key, bound_session_id)
+                    switched = session_store.switch_session(session_key, bound_session_id)
                     if switched is not None:
                         session_entry = switched
             else:
@@ -6574,7 +6885,7 @@ class GatewayRunner:
             # - the platform is excluded (e.g. api_server, webhook)
             # - the expired session had no activity (nothing was cleared)
             try:
-                policy = self.session_store.config.get_reset_policy(
+                policy = session_store.config.get_reset_policy(
                     platform=source.platform,
                     session_type=getattr(source, 'chat_type', 'dm'),
                 )
@@ -6658,7 +6969,7 @@ class GatewayRunner:
                 logger.warning("[Gateway] Failed to auto-load skill(s) %s: %s", _skill_names, e)
 
         # Load conversation history from transcript
-        history = self.session_store.load_transcript(session_entry.session_id)
+        history = session_store.load_transcript(session_entry.session_id)
         
         # -----------------------------------------------------------------
         # Session hygiene: auto-compress pathologically large transcripts
@@ -6882,9 +7193,9 @@ class GatewayRunner:
                                     _hyg_new_sid = _hyg_agent.session_id
                                     if _hyg_new_sid != session_entry.session_id:
                                         session_entry.session_id = _hyg_new_sid
-                                        self.session_store._save()
+                                        session_store._save()
 
-                                    self.session_store.rewrite_transcript(
+                                    session_store.rewrite_transcript(
                                         session_entry.session_id, _compressed
                                     )
                                     # Reset stored token count — transcript was rewritten
@@ -6973,7 +7284,7 @@ class GatewayRunner:
                         )
 
         # First-message onboarding -- only on the very first interaction ever
-        if not history and not self.session_store.has_any_sessions():
+        if not history and not session_store.has_any_sessions():
             context_prompt += (
                 "\n\n[System note: This is the user's very first message ever. "
                 "Briefly introduce yourself and mention that /help shows available commands. "
@@ -7066,6 +7377,7 @@ class GatewayRunner:
                 run_generation=run_generation,
                 event_message_id=self._reply_anchor_for_event(event),
                 channel_prompt=event.channel_prompt,
+                session_db=session_db,
             )
 
             # Stop persistent typing indicator now that the agent is done
@@ -7126,7 +7438,7 @@ class GatewayRunner:
             if session_key and _should_clear_resume_pending_after_turn(agent_result):
                 self._clear_restart_failure_count(session_key)
                 try:
-                    self.session_store.clear_resume_pending(session_key)
+                    session_store.clear_resume_pending(session_key)
                 except Exception as _e:
                     logger.debug(
                         "clear_resume_pending failed for %s: %s",
@@ -7287,7 +7599,7 @@ class GatewayRunner:
                     "Auto-resetting session %s after compression exhaustion.",
                     session_entry.session_id,
                 )
-                self.session_store.reset_session(session_key)
+                session_store.reset_session(session_key)
                 self._evict_cached_agent(session_key)
                 self._session_model_overrides.pop(session_key, None)
                 self._set_session_reasoning_override(session_key, None)
@@ -7308,7 +7620,7 @@ class GatewayRunner:
                 pass  # Skip all transcript writes — don't grow a broken session
             elif not history:
                 tool_defs = agent_result.get("tools", [])
-                self.session_store.append_to_transcript(
+                session_store.append_to_transcript(
                     session_entry.session_id,
                     {
                         "role": "session_meta",
@@ -7330,7 +7642,7 @@ class GatewayRunner:
                 # message so the next message can load a transcript that
                 # reflects what was said.  Skip the assistant error text since
                 # it's a gateway-generated hint, not model output. (#7100)
-                self.session_store.append_to_transcript(
+                session_store.append_to_transcript(
                     session_entry.session_id,
                     {"role": "user", "content": message_text, "timestamp": ts},
                 )
@@ -7340,12 +7652,12 @@ class GatewayRunner:
 
                 # If no new messages found (edge case), fall back to simple user/assistant
                 if not new_messages:
-                    self.session_store.append_to_transcript(
+                    session_store.append_to_transcript(
                         session_entry.session_id,
                         {"role": "user", "content": message_text, "timestamp": ts}
                     )
                     if response:
-                        self.session_store.append_to_transcript(
+                        session_store.append_to_transcript(
                             session_entry.session_id,
                             {"role": "assistant", "content": response, "timestamp": ts}
                         )
@@ -7354,14 +7666,14 @@ class GatewayRunner:
                     # _flush_messages_to_session_db(), so skip the DB write here
                     # to prevent the duplicate-write bug (#860).  We still write
                     # to JSONL for backward compatibility and as a backup.
-                    agent_persisted = self._session_db is not None
+                    agent_persisted = session_db is not None
                     for msg in new_messages:
                         # Skip system messages (they're rebuilt each run)
                         if msg.get("role") == "system":
                             continue
                         # Add timestamp to each message for debugging
                         entry = {**msg, "timestamp": ts}
-                        self.session_store.append_to_transcript(
+                        session_store.append_to_transcript(
                             session_entry.session_id, entry,
                             skip_db=agent_persisted,
                         )
@@ -7369,7 +7681,7 @@ class GatewayRunner:
             # Token counts and model are now persisted by the agent directly.
             # Keep only last_prompt_tokens here for context-window tracking and
             # compression decisions.
-            self.session_store.update_session(
+            session_store.update_session(
                 session_entry.session_key,
                 last_prompt_tokens=agent_result.get("last_prompt_tokens", 0),
             )
@@ -7476,6 +7788,8 @@ class GatewayRunner:
         finally:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
+            if _profile_home_token is not None:
+                reset_hermes_home_override(_profile_home_token)
 
     def _format_session_info(self) -> str:
         """Resolve current model config and return a formatted info block.
@@ -7606,7 +7920,9 @@ class GatewayRunner:
 
         # Snapshot the old entry so on_session_finalize can report the
         # expiring session id before reset_session() rotates it.
-        old_entry = self.session_store._entries.get(session_key)
+        active_session_store = self._session_store_for_source(source)
+        active_session_db = getattr(active_session_store, "_db", None)
+        old_entry = active_session_store._entries.get(session_key)
 
         # Close tool resources on the old agent (terminal sandboxes, browser
         # daemons, background processes) before evicting from cache.
@@ -7640,7 +7956,7 @@ class GatewayRunner:
             pass
 
         # Reset the session
-        new_entry = self.session_store.reset_session(session_key)
+        new_entry = active_session_store.reset_session(session_key)
 
         # Clear any session-scoped model/reasoning overrides so the next agent
         # picks up configured defaults instead of previous session switches.
@@ -7687,13 +8003,13 @@ class GatewayRunner:
             header = self._telegram_topic_new_header(source) or "✨ Session reset! Starting fresh."
         else:
             # No existing session, just create one
-            new_entry = self.session_store.get_or_create_session(source, force_new=True)
+            new_entry = active_session_store.get_or_create_session(source, force_new=True)
             header = self._telegram_topic_new_header(source) or "✨ New session started!"
 
         # Set session title if provided with /new <title>
         _title_arg = event.get_command_args().strip()
         _title_note = ""
-        if _title_arg and self._session_db and new_entry:
+        if _title_arg and active_session_db and new_entry:
             from hermes_state import SessionDB
             try:
                 sanitized = SessionDB.sanitize_title(_title_arg)
@@ -7702,7 +8018,7 @@ class GatewayRunner:
                 _title_note = f"\n⚠️ Title rejected: {e}"
             if sanitized:
                 try:
-                    self._session_db.set_session_title(new_entry.session_id, sanitized)
+                    active_session_db.set_session_title(new_entry.session_id, sanitized)
                     header = f"✨ New session started: {sanitized}"
                 except ValueError as e:
                     _title_note = f"\n⚠️ {e} — session started untitled."
@@ -7840,7 +8156,9 @@ class GatewayRunner:
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command."""
         source = event.source
-        session_entry = self.session_store.get_or_create_session(source)
+        session_store = self._session_store_for_source(source)
+        session_db = self._session_db_for_source(source)
+        session_entry = session_store.get_or_create_session(source)
 
         connected_platforms = [p.value for p in self.adapters.keys()]
 
@@ -7860,13 +8178,13 @@ class GatewayRunner:
         # single source of truth; reading it here keeps /status accurate
         # without duplicating token writes into two stores.
         db_total_tokens = 0
-        if self._session_db:
+        if session_db:
             try:
-                title = self._session_db.get_session_title(session_entry.session_id)
+                title = session_db.get_session_title(session_entry.session_id)
             except Exception:
                 title = None
             try:
-                row = self._session_db.get_session(session_entry.session_id)
+                row = session_db.get_session(session_entry.session_id)
                 if row:
                     db_total_tokens = (
                         (row.get("input_tokens") or 0)
@@ -8002,7 +8320,8 @@ class GatewayRunner:
         The session is preserved so the user can continue the conversation.
         """
         source = event.source
-        session_entry = self.session_store.get_or_create_session(source)
+        session_store = self._session_store_for_source(source)
+        session_entry = session_store.get_or_create_session(source)
         session_key = session_entry.session_key
 
         agent = self._running_agents.get(session_key)
@@ -8605,6 +8924,11 @@ class GatewayRunner:
         from hermes_constants import display_hermes_home
 
         args = event.get_command_args().strip().lower()
+        if getattr(event.source, "agent_profile", None):
+            return (
+                "`/personality` is disabled in routed profile topics. "
+                "Edit that profile's SOUL.md or config.yaml directly."
+            )
         config_path = _hermes_home / 'config.yaml'
 
         try:
@@ -8672,8 +8996,9 @@ class GatewayRunner:
     async def _handle_retry_command(self, event: MessageEvent) -> str:
         """Handle /retry command - re-send the last user message."""
         source = event.source
-        session_entry = self.session_store.get_or_create_session(source)
-        history = self.session_store.load_transcript(session_entry.session_id)
+        session_store = self._session_store_for_source(source)
+        session_entry = session_store.get_or_create_session(source)
+        history = session_store.load_transcript(session_entry.session_id)
         
         # Find the last user message
         last_user_msg = None
@@ -8689,7 +9014,7 @@ class GatewayRunner:
         
         # Truncate history to before the last user message and persist
         truncated = history[:last_user_idx]
-        self.session_store.rewrite_transcript(session_entry.session_id, truncated)
+        session_store.rewrite_transcript(session_entry.session_id, truncated)
         # Reset stored token count — transcript was truncated
         session_entry.last_prompt_tokens = 0
         
@@ -8741,7 +9066,8 @@ class GatewayRunner:
             logger.debug("goal manager unavailable: %s", exc)
             return None, None
         try:
-            session_entry = self.session_store.get_or_create_session(event.source)
+            session_store = self._session_store_for_source(event.source)
+            session_entry = session_store.get_or_create_session(event.source)
         except Exception as exc:
             logger.debug("goal manager: session lookup failed: %s", exc)
             return None, None
@@ -8969,8 +9295,9 @@ class GatewayRunner:
     async def _handle_undo_command(self, event: MessageEvent) -> str:
         """Handle /undo command - remove the last user/assistant exchange."""
         source = event.source
-        session_entry = self.session_store.get_or_create_session(source)
-        history = self.session_store.load_transcript(session_entry.session_id)
+        session_store = self._session_store_for_source(source)
+        session_entry = session_store.get_or_create_session(source)
+        history = session_store.load_transcript(session_entry.session_id)
         
         # Find the last user message and remove everything from it onward
         last_user_idx = None
@@ -8984,7 +9311,7 @@ class GatewayRunner:
         
         removed_msg = history[last_user_idx].get("content", "")
         removed_count = len(history) - last_user_idx
-        self.session_store.rewrite_transcript(session_entry.session_id, history[:last_user_idx])
+        session_store.rewrite_transcript(session_entry.session_id, history[:last_user_idx])
         # Reset stored token count — transcript was truncated
         session_entry.last_prompt_tokens = 0
         
@@ -9910,7 +10237,11 @@ class GatewayRunner:
         config_path = _hermes_home / "config.yaml"
         self._service_tier = self._load_service_tier()
 
-        user_config = _load_gateway_config()
+        user_config = (
+            _load_gateway_config(_profile_home)
+            if _profile_home is not None
+            else _load_gateway_config()
+        )
         model = _resolve_gateway_model(user_config)
         if not model_supports_fast_mode(model):
             return "⚡ /fast is only available for OpenAI models that support Priority Processing."
@@ -10140,8 +10471,9 @@ class GatewayRunner:
         more aggressive about discarding everything else.
         """
         source = event.source
-        session_entry = self.session_store.get_or_create_session(source)
-        history = self.session_store.load_transcript(session_entry.session_id)
+        session_store = self._session_store_for_source(source)
+        session_entry = session_store.get_or_create_session(source)
+        history = session_store.load_transcript(session_entry.session_id)
 
         if not history or len(history) < 4:
             return "Not enough conversation to compress (need at least 4 messages)."
@@ -10207,11 +10539,11 @@ class GatewayRunner:
                 new_session_id = tmp_agent.session_id
                 if new_session_id != session_entry.session_id:
                     session_entry.session_id = new_session_id
-                    self.session_store._save()
+                    session_store._save()
 
-                self.session_store.rewrite_transcript(new_session_id, compressed)
+                session_store.rewrite_transcript(new_session_id, compressed)
                 # Reset stored token count — transcript changed, old value is stale
-                self.session_store.update_session(
+                session_store.update_session(
                     session_entry.session_key, last_prompt_tokens=0
                 )
                 new_tokens = estimate_request_tokens_rough(
@@ -10767,20 +11099,22 @@ class GatewayRunner:
     async def _handle_title_command(self, event: MessageEvent) -> str:
         """Handle /title command — set or show the current session's title."""
         source = event.source
-        session_entry = self.session_store.get_or_create_session(source)
+        session_store = self._session_store_for_source(source)
+        session_db = self._session_db_for_source(source)
+        session_entry = session_store.get_or_create_session(source)
         session_id = session_entry.session_id
 
-        if not self._session_db:
+        if not session_db:
             from hermes_state import format_session_db_unavailable
             return format_session_db_unavailable()
 
         # Ensure session exists in SQLite DB (it may only exist in session_store
         # if this is the first command in a new session)
-        existing_title = self._session_db.get_session_title(session_id)
+        existing_title = session_db.get_session_title(session_id)
         if existing_title is None:
             # Session doesn't exist in DB yet — create it
             try:
-                self._session_db.create_session(
+                session_db.create_session(
                     session_id=session_id,
                     source=source.platform.value if source.platform else "unknown",
                     user_id=source.user_id,
@@ -10792,14 +11126,14 @@ class GatewayRunner:
         if title_arg:
             # Sanitize the title before setting
             try:
-                sanitized = self._session_db.sanitize_title(title_arg)
+                sanitized = session_db.sanitize_title(title_arg)
             except ValueError as e:
                 return f"⚠️ {e}"
             if not sanitized:
                 return "⚠️ Title is empty after cleanup. Please use printable characters."
             # Set the title
             try:
-                if self._session_db.set_session_title(session_id, sanitized):
+                if session_db.set_session_title(session_id, sanitized):
                     return f"✏️ Session title set: **{sanitized}**"
                 else:
                     return "Session not found in database."
@@ -10807,7 +11141,7 @@ class GatewayRunner:
                 return f"⚠️ {e}"
         else:
             # Show the current title and session ID
-            title = self._session_db.get_session_title(session_id)
+            title = session_db.get_session_title(session_id)
             if title:
                 return f"📌 Session: `{session_id}`\nTitle: **{title}**"
             else:
@@ -10815,11 +11149,13 @@ class GatewayRunner:
 
     async def _handle_resume_command(self, event: MessageEvent) -> str:
         """Handle /resume command — switch to a previously-named session."""
-        if not self._session_db:
+        source = event.source
+        session_store = self._session_store_for_source(source)
+        session_db = self._session_db_for_source(source)
+        if not session_db:
             from hermes_state import format_session_db_unavailable
             return format_session_db_unavailable()
 
-        source = event.source
         session_key = self._session_key_for_source(source)
         name = event.get_command_args().strip()
 
@@ -10827,7 +11163,7 @@ class GatewayRunner:
             # List recent titled sessions for this user/platform
             try:
                 user_source = source.platform.value if source.platform else None
-                sessions = self._session_db.list_sessions_rich(
+                sessions = session_db.list_sessions_rich(
                     source=user_source, limit=10
                 )
                 titled = [s for s in sessions if s.get("title")]
@@ -10850,7 +11186,7 @@ class GatewayRunner:
                 return f"Could not list sessions: {e}"
 
         # Resolve the name to a session ID.
-        target_id = self._session_db.resolve_session_by_title(name)
+        target_id = session_db.resolve_session_by_title(name)
         if not target_id:
             return (
                 f"No session found matching '**{name}**'.\n"
@@ -10859,12 +11195,12 @@ class GatewayRunner:
         # Compression creates child continuations that hold the live transcript.
         # Follow that chain so gateway /resume matches CLI behavior (#15000).
         try:
-            target_id = self._session_db.resolve_resume_session_id(target_id)
+            target_id = session_db.resolve_resume_session_id(target_id)
         except Exception as e:
             logger.debug("Failed to resolve resume continuation for %s: %s", target_id, e)
 
         # Check if already on that session
-        current_entry = self.session_store.get_or_create_session(source)
+        current_entry = session_store.get_or_create_session(source)
         if current_entry.session_id == target_id:
             return f"📌 Already on session **{name}**."
 
@@ -10872,7 +11208,7 @@ class GatewayRunner:
         self._release_running_agent_state(session_key)
 
         # Switch the session entry to point at the old session
-        new_entry = self.session_store.switch_session(session_key, target_id)
+        new_entry = session_store.switch_session(session_key, target_id)
         if not new_entry:
             return "Failed to switch session."
         self._clear_session_boundary_security_state(session_key)
@@ -10885,10 +11221,10 @@ class GatewayRunner:
         self._evict_cached_agent(session_key)
 
         # Get the title for confirmation
-        title = self._session_db.get_session_title(target_id) or name
+        title = session_db.get_session_title(target_id) or name
 
         # Count messages for context
-        history = self.session_store.load_transcript(target_id)
+        history = session_store.load_transcript(target_id)
         msg_count = len([m for m in history if m.get("role") == "user"]) if history else 0
         msg_part = f" ({msg_count} message{'s' if msg_count != 1 else ''})" if msg_count else ""
 
@@ -10903,16 +11239,17 @@ class GatewayRunner:
         """
         import uuid as _uuid
 
-        if not self._session_db:
+        source = event.source
+        session_store = self._session_store_for_source(source)
+        session_db = self._session_db_for_source(source)
+        if not session_db:
             from hermes_state import format_session_db_unavailable
             return format_session_db_unavailable()
-
-        source = event.source
         session_key = self._session_key_for_source(source)
 
         # Load the current session and its transcript
-        current_entry = self.session_store.get_or_create_session(source)
-        history = self.session_store.load_transcript(current_entry.session_id)
+        current_entry = session_store.get_or_create_session(source)
+        history = session_store.load_transcript(current_entry.session_id)
         if not history:
             return "No conversation to branch — send a message first."
 
@@ -10929,15 +11266,15 @@ class GatewayRunner:
         if branch_name:
             branch_title = branch_name
         else:
-            current_title = self._session_db.get_session_title(current_entry.session_id)
+            current_title = session_db.get_session_title(current_entry.session_id)
             base = current_title or "branch"
-            branch_title = self._session_db.get_next_title_in_lineage(base)
+            branch_title = session_db.get_next_title_in_lineage(base)
 
         parent_session_id = current_entry.session_id
 
         # Create the new session with parent link
         try:
-            self._session_db.create_session(
+            session_db.create_session(
                 session_id=new_session_id,
                 source=source.platform.value if source.platform else "gateway",
                 model=(self.config.get("model", {}) or {}).get("default") if isinstance(self.config, dict) else None,
@@ -10950,7 +11287,7 @@ class GatewayRunner:
         # Copy conversation history to the new session
         for msg in history:
             try:
-                self._session_db.append_message(
+                session_db.append_message(
                     session_id=new_session_id,
                     role=msg.get("role", "user"),
                     content=msg.get("content"),
@@ -10969,12 +11306,12 @@ class GatewayRunner:
 
         # Set title
         try:
-            self._session_db.set_session_title(new_session_id, branch_title)
+            session_db.set_session_title(new_session_id, branch_title)
         except Exception:
             pass
 
         # Switch the session store entry to the new session
-        new_entry = self.session_store.switch_session(session_key, new_session_id)
+        new_entry = session_store.switch_session(session_key, new_session_id)
         if not new_entry:
             return "Branch created but failed to switch to it."
         self._clear_session_boundary_security_state(session_key)
@@ -10999,6 +11336,8 @@ class GatewayRunner:
         available whenever the user asks, not only while the agent is running.
         """
         source = event.source
+        session_store = self._session_store_for_source(source)
+        session_db = self._session_db_for_source(source)
         session_key = self._session_key_for_source(source)
 
         # Try running agent first (mid-turn), then cached agent (between turns)
@@ -11019,10 +11358,10 @@ class GatewayRunner:
         provider = getattr(agent, "provider", None) if agent and agent is not _AGENT_PENDING_SENTINEL else None
         base_url = getattr(agent, "base_url", None) if agent and agent is not _AGENT_PENDING_SENTINEL else None
         api_key = getattr(agent, "api_key", None) if agent and agent is not _AGENT_PENDING_SENTINEL else None
-        if not provider and getattr(self, "_session_db", None) is not None:
+        if not provider and session_db is not None:
             try:
-                _entry_for_billing = self.session_store.get_or_create_session(source)
-                persisted = self._session_db.get_session(_entry_for_billing.session_id) or {}
+                _entry_for_billing = session_store.get_or_create_session(source)
+                persisted = session_db.get_session(_entry_for_billing.session_id) or {}
             except Exception:
                 persisted = {}
             provider = provider or persisted.get("billing_provider")
@@ -11108,8 +11447,8 @@ class GatewayRunner:
             return "\n".join(lines)
 
         # No agent at all -- check session history for a rough count
-        session_entry = self.session_store.get_or_create_session(source)
-        history = self.session_store.load_transcript(session_entry.session_id)
+        session_entry = session_store.get_or_create_session(source)
+        history = session_store.load_transcript(session_entry.session_id)
         if history:
             from agent.model_metadata import estimate_messages_tokens_rough
             msgs = [m for m in history if m.get("role") in ("user", "assistant") and m.get("content")]
@@ -11263,7 +11602,9 @@ class GatewayRunner:
         button, text reply, or has the confirm gate disabled.
         """
         loop = asyncio.get_running_loop()
+        profile_home_token = None
         try:
+            profile_home_token = self._set_command_hermes_home_for_source(event.source)
             from tools.mcp_tool import shutdown_mcp_servers, discover_mcp_tools, _servers, _lock
 
             # Capture old server names before shutdown
@@ -11275,7 +11616,8 @@ class GatewayRunner:
             await loop.run_in_executor(None, shutdown_mcp_servers)
 
             # Reconnect by discovering tools (reads config.yaml fresh)
-            new_tools = await loop.run_in_executor(None, discover_mcp_tools)
+            ctx = copy_context()
+            new_tools = await loop.run_in_executor(None, lambda: ctx.run(discover_mcp_tools))
 
             # Compute what changed
             with _lock:
@@ -11314,8 +11656,9 @@ class GatewayRunner:
                 "content": f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. The tool list for this conversation has been updated accordingly.]",
             }
             try:
-                session_entry = self.session_store.get_or_create_session(event.source)
-                self.session_store.append_to_transcript(
+                session_store = self._session_store_for_source(event.source)
+                session_entry = session_store.get_or_create_session(event.source)
+                session_store.append_to_transcript(
                     session_entry.session_id, reload_msg
                 )
             except Exception:
@@ -11326,6 +11669,9 @@ class GatewayRunner:
         except Exception as e:
             logger.warning("MCP reload failed: %s", e)
             return f"❌ MCP reload failed: {e}"
+        finally:
+            if profile_home_token is not None:
+                reset_hermes_home_override(profile_home_token)
 
     async def _handle_reload_skills_command(self, event: MessageEvent) -> str:
         """Handle /reload-skills — rescan skills dir, queue a note for next turn.
@@ -11343,10 +11689,13 @@ class GatewayRunner:
         alternation is preserved.
         """
         loop = asyncio.get_running_loop()
+        profile_home_token = None
         try:
+            profile_home_token = self._set_command_hermes_home_for_source(event.source)
             from agent.skill_commands import reload_skills
 
-            result = await loop.run_in_executor(None, reload_skills)
+            ctx = copy_context()
+            result = await loop.run_in_executor(None, lambda: ctx.run(reload_skills))
             added = result.get("added", [])      # [{"name", "description"}, ...]
             removed = result.get("removed", [])  # [{"name", "description"}, ...]
             total = result.get("total", 0)
@@ -11424,6 +11773,9 @@ class GatewayRunner:
         except Exception as e:
             logger.warning("Skills reload failed: %s", e)
             return f"❌ Skills reload failed: {e}"
+        finally:
+            if profile_home_token is not None:
+                reset_hermes_home_override(profile_home_token)
 
     # ------------------------------------------------------------------
     # Slash-command confirmation primitive (generic)
@@ -11615,19 +11967,7 @@ class GatewayRunner:
         reply_to_message_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Build the metadata dict platforms need for thread-aware replies."""
-        thread_id = getattr(source, "thread_id", None)
-        if thread_id is None:
-            return None
-        metadata: Dict[str, Any] = {"thread_id": thread_id}
-        if (
-            getattr(source, "platform", None) == Platform.TELEGRAM
-            and getattr(source, "chat_type", None) == "dm"
-        ):
-            metadata["telegram_dm_topic_reply_fallback"] = True
-            anchor = reply_to_message_id or getattr(source, "message_id", None)
-            if anchor is not None:
-                metadata["telegram_reply_to_message_id"] = str(anchor)
-        return metadata
+        return _base_thread_metadata_for_source(source, reply_to_message_id)
 
     @staticmethod
     def _reply_anchor_for_event(event: MessageEvent) -> Optional[str]:
@@ -12398,6 +12738,8 @@ class GatewayRunner:
             user_id=str(context.source.user_id) if context.source.user_id else "",
             user_name=str(context.source.user_name) if context.source.user_name else "",
             session_key=context.session_key,
+            agent_profile=str(getattr(context.source, "agent_profile", None) or ""),
+            agent_hermes_home=str(getattr(context.source, "agent_hermes_home", None) or ""),
         )
 
     def _clear_session_env(self, tokens: list) -> None:
@@ -12650,7 +12992,7 @@ class GatewayRunner:
             )
             return None
 
-        return SessionSource(
+        source = SessionSource(
             platform=platform,
             chat_id=chat_id,
             chat_type=chat_type,
@@ -12658,6 +13000,9 @@ class GatewayRunner:
             user_id=str(evt.get("user_id") or "").strip() or None,
             user_name=str(evt.get("user_name") or "").strip() or None,
         )
+        source.agent_profile = str(evt.get("agent_profile") or "").strip() or None
+        source.agent_hermes_home = str(evt.get("agent_hermes_home") or "").strip() or None
+        return source
 
     async def _inject_watch_notification(self, synth_text: str, evt: dict) -> None:
         """Inject a watch-pattern notification as a synthetic message event.
@@ -12720,6 +13065,8 @@ class GatewayRunner:
         thread_id = watcher.get("thread_id", "")
         user_id = watcher.get("user_id", "")
         user_name = watcher.get("user_name", "")
+        agent_profile = watcher.get("agent_profile", "")
+        agent_hermes_home = watcher.get("agent_hermes_home", "")
         agent_notify = watcher.get("notify_on_complete", False)
         notify_mode = self._load_background_notifications_mode()
 
@@ -12770,6 +13117,8 @@ class GatewayRunner:
                         "thread_id": thread_id,
                         "user_id": user_id,
                         "user_name": user_name,
+                        "agent_profile": agent_profile,
+                        "agent_hermes_home": agent_hermes_home,
                     })
                     if not source:
                         logger.warning(
@@ -12899,6 +13248,29 @@ class GatewayRunner:
         except Exception:
             out["tools.registry_generation"] = None
         return out
+
+    @staticmethod
+    def _stable_config_digest(value: Any) -> str:
+        """Return a stable short digest for cache-sensitive config fragments."""
+        import hashlib
+
+        try:
+            payload = json.dumps(value, sort_keys=True, default=str)
+        except Exception:
+            payload = repr(value)
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    @staticmethod
+    def _file_content_digest(path: Path) -> str:
+        """Return a cache-safe digest for a file that may not exist."""
+        import hashlib
+
+        try:
+            if not path.is_file():
+                return "missing"
+            return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        except Exception as exc:
+            return f"error:{type(exc).__name__}"
 
     @staticmethod
     def _agent_config_signature(
@@ -13629,6 +14001,7 @@ class GatewayRunner:
         _interrupt_depth: int = 0,
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
+        session_db: Any = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -13642,6 +14015,18 @@ class GatewayRunner:
         This is run in a thread pool to not block the event loop.
         Supports interruption via new messages.
         """
+        # Resolve the routed profile's SessionStore/SessionDB once so every
+        # post-turn write inside _run_agent (compression split entry update,
+        # auto-title, resume_pending lookup) targets the profile that owns
+        # this conversation. Without this, lines below silently fell back
+        # to self.session_store / self._session_db — the gateway-global
+        # stores — which caused routed compressed sessions to become
+        # unreachable on the next turn and routed auto-titles to land in
+        # the wrong DB (bug E in the topic-profile-routing review).
+        session_store = self._session_store_for_source(source)
+        if session_db is None:
+            session_db = self._session_db_for_source(source)
+
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
             return await self._run_agent_via_proxy(
@@ -13662,9 +14047,47 @@ class GatewayRunner:
             if run_generation is None or not session_key:
                 return True
             return self._is_session_run_current(session_key, run_generation)
-        
+
+        try:
+            _profile_home = self._profile_home_for_source(source)
+        except TopicProfileRoutingError as exc:
+            logger.error("Topic profile routing failed closed before agent run: %s", exc)
+            return {
+                "final_response": f"⚠️ Topic profile routing failed: {exc}",
+                "messages": [],
+                "api_calls": 0,
+                "tools": [],
+            }
+
         user_config = _load_gateway_config()
         platform_key = _platform_config_key(source.platform)
+
+        if _profile_home is not None:
+            try:
+                gateway_sessions = getattr(
+                    getattr(self, "session_store", None),
+                    "sessions_dir",
+                    None,
+                )
+                gateway_home = (
+                    gateway_sessions.parent
+                    if gateway_sessions is not None
+                    else _hermes_home
+                )
+                notice = _topic_profile_tool_isolation_notice(
+                    _load_gateway_config(gateway_home),
+                    user_config,
+                    platform_key,
+                )
+                if notice:
+                    logger.info(
+                        "%s profile=%s home=%s",
+                        notice,
+                        getattr(source, "agent_profile", ""),
+                        _profile_home,
+                    )
+            except Exception:
+                logger.debug("Could not evaluate routed profile tool isolation notice", exc_info=True)
 
         from hermes_cli.tools_config import _get_platform_tools
         enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
@@ -13888,6 +14311,9 @@ class GatewayRunner:
             if source.platform == Platform.FEISHU and source.thread_id and event_message_id
             else None
         )
+        if _progress_reply_to:
+            _progress_metadata = dict(_progress_metadata or {})
+            _progress_metadata["reply_to_message_id"] = _progress_reply_to
 
         async def send_progress_messages():
             if not progress_queue:
@@ -14195,20 +14621,64 @@ class GatewayRunner:
             event_channel_prompt = (channel_prompt or "").strip()
             if event_channel_prompt:
                 combined_ephemeral = (combined_ephemeral + "\n\n" + event_channel_prompt).strip()
-            if self._ephemeral_system_prompt:
-                combined_ephemeral = (combined_ephemeral + "\n\n" + self._ephemeral_system_prompt).strip()
+            turn_ephemeral_prompt = self._ephemeral_system_prompt
+            if _profile_home is not None:
+                turn_ephemeral_prompt = self._load_ephemeral_system_prompt(
+                    config=user_config,
+                    hermes_home=_profile_home,
+                    include_env=True,
+                )
+            if turn_ephemeral_prompt:
+                combined_ephemeral = (combined_ephemeral + "\n\n" + turn_ephemeral_prompt).strip()
 
-            # Re-read .env and config for fresh credentials (gateway is long-lived,
-            # keys may change without restart). Keep config.yaml authoritative for
-            # runtime budget settings bridged into env vars.
-            _reload_runtime_env_preserving_config_authority()
+            pr = (
+                self._load_provider_routing(config=user_config, hermes_home=_profile_home)
+                if _profile_home is not None
+                else self._provider_routing
+            )
+            turn_prefill_messages = (
+                self._load_prefill_messages(
+                    config=user_config,
+                    hermes_home=_profile_home,
+                    include_env=False,
+                )
+                if _profile_home is not None
+                else self._prefill_messages
+            )
+
+            runtime_env = None
+            if _profile_home is not None:
+                try:
+                    from hermes_cli.env_loader import read_hermes_dotenv_values
+                    runtime_env = read_hermes_dotenv_values(hermes_home=_profile_home)
+                except Exception as exc:
+                    logger.debug("Could not read routed profile .env from %s: %s", _profile_home, exc)
+                    runtime_env = {}
+            else:
+                # Re-read .env and config for fresh credentials (gateway is long-lived,
+                # keys may change without restart). Keep config.yaml authoritative for
+                # runtime budget settings bridged into env vars.
+                _reload_runtime_env_preserving_config_authority()
 
             try:
                 model, runtime_kwargs = self._resolve_session_agent_runtime(
                     source=source,
                     session_key=session_key,
                     user_config=user_config,
+                    runtime_env=runtime_env,
                 )
+                if _profile_home is not None:
+                    from hermes_cli.auth import has_usable_secret
+                    if (
+                        not runtime_kwargs.get("credential_pool")
+                        and not runtime_kwargs.get("command")
+                        and not has_usable_secret(str(runtime_kwargs.get("api_key") or ""))
+                    ):
+                        raise RuntimeError(
+                            f"Routed profile {getattr(source, 'agent_profile', '')!r} has no "
+                            "profile-scoped provider credentials. Add the API key to that "
+                            "profile's .env/config/auth store; gateway credentials are not reused."
+                        )
                 logger.debug(
                     "run_agent resolved: model=%s provider=%s session=%s",
                     model, runtime_kwargs.get("provider"), session_key or "",
@@ -14221,13 +14691,18 @@ class GatewayRunner:
                     "tools": [],
                 }
 
-            pr = self._provider_routing
             reasoning_config = self._resolve_session_reasoning_config(
                 source=source,
                 session_key=session_key,
+                user_config=user_config if _profile_home is not None else None,
+                hermes_home=_profile_home,
             )
             self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
+            self._service_tier = (
+                self._load_service_tier(config=user_config, hermes_home=_profile_home)
+                if _profile_home is not None
+                else self._load_service_tier()
+            )
             # Set up stream consumer for token streaming or interim commentary.
             _stream_consumer = None
             _stream_delta_cb = None
@@ -14289,11 +14764,11 @@ class GatewayRunner:
                             fresh_final_after_seconds=_fresh_final_secs,
                         )
                         _stream_consumer = GatewayStreamConsumer(
-                            adapter=_adapter,
-                            chat_id=source.chat_id,
-                            config=_consumer_cfg,
-                            metadata=_status_thread_metadata,
-                            on_new_message=(
+                        adapter=_adapter,
+                        chat_id=source.chat_id,
+                        config=_consumer_cfg,
+                        metadata=_status_thread_metadata,
+                        on_new_message=(
                                 (lambda: progress_queue.put(("__reset__",)))
                                 if progress_queue is not None
                                 else None
@@ -14331,6 +14806,14 @@ class GatewayRunner:
                     logger.debug("interim_assistant_callback error: %s", _e)
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            cache_keys = self._extract_cache_busting_config(user_config)
+            active_home = _profile_home or get_hermes_home()
+            cache_keys["hermes_home"] = str(active_home)
+            cache_keys["soul_md.digest"] = self._file_content_digest(active_home / "SOUL.md")
+            cache_keys["provider_routing.digest"] = self._stable_config_digest(pr)
+            cache_keys["prefill_messages.digest"] = self._stable_config_digest(
+                turn_prefill_messages or []
+            )
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -14340,7 +14823,7 @@ class GatewayRunner:
                 turn_route["runtime"],
                 enabled_toolsets,
                 combined_ephemeral,
-                cache_keys=self._extract_cache_busting_config(user_config),
+                cache_keys=cache_keys,
             )
             agent = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -14371,7 +14854,7 @@ class GatewayRunner:
                     enabled_toolsets=enabled_toolsets,
                     disabled_toolsets=disabled_toolsets,
                     ephemeral_system_prompt=combined_ephemeral or None,
-                    prefill_messages=self._prefill_messages or None,
+                    prefill_messages=turn_prefill_messages or None,
                     reasoning_config=reasoning_config,
                     service_tier=self._service_tier,
                     request_overrides=turn_route.get("request_overrides"),
@@ -14390,8 +14873,13 @@ class GatewayRunner:
                     chat_type=source.chat_type,
                     thread_id=source.thread_id,
                     gateway_session_key=session_key,
-                    session_db=self._session_db,
-                    fallback_model=self._fallback_model,
+                    session_db=session_db if session_db is not None else self._session_db,
+                    fallback_model=(
+                        user_config.get("fallback_providers")
+                        or user_config.get("fallback_model")
+                        or (None if _profile_home is not None else self._fallback_model)
+                    ),
+                    runtime_env=runtime_env,
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
@@ -14644,7 +15132,7 @@ class GatewayRunner:
             _resume_entry = None
             if session_key:
                 try:
-                    _resume_entry = self.session_store._entries.get(session_key)
+                    _resume_entry = session_store._entries.get(session_key)
                 except Exception:
                     _resume_entry = None
             _is_resume_pending = bool(
@@ -14826,10 +15314,10 @@ class GatewayRunner:
                     "Session split detected: %s → %s (compression)",
                     session_id, agent.session_id,
                 )
-                entry = self.session_store._entries.get(session_key)
+                entry = session_store._entries.get(session_key)
                 if entry:
                     entry.session_id = agent.session_id
-                    self.session_store._save()
+                    session_store._save()
 
             effective_session_id = getattr(agent, 'session_id', session_id) if agent else session_id
 
@@ -14841,7 +15329,7 @@ class GatewayRunner:
             _effective_history_offset = 0 if _session_was_split else len(agent_history)
 
             # Auto-generate session title after first exchange (non-blocking)
-            if final_response and self._session_db:
+            if final_response and session_db:
                 try:
                     from agent.title_generator import maybe_auto_title
                     all_msgs = result_holder[0].get("messages", []) if result_holder[0] else []
@@ -14869,7 +15357,7 @@ class GatewayRunner:
                             title,
                         )
                     maybe_auto_title(
-                        self._session_db,
+                        session_db,
                         effective_session_id,
                         message,
                         final_response,
@@ -15449,6 +15937,7 @@ class GatewayRunner:
                     _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id,
                     channel_prompt=next_channel_prompt,
+                    session_db=session_db,
                 )
         finally:
             # Stop progress sender, interrupt monitor, and notification task

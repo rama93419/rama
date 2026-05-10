@@ -296,6 +296,30 @@ async def test_send_retries_without_thread_on_thread_not_found():
 
 
 @pytest.mark.asyncio
+async def test_send_does_not_fallback_to_main_chat_when_routed_topic_missing():
+    """Routed profile replies must not leak into the parent chat."""
+    adapter = _make_adapter()
+
+    call_log = []
+
+    async def mock_send_message(**kwargs):
+        call_log.append(dict(kwargs))
+        raise FakeBadRequest("Message thread not found")
+
+    adapter._bot = SimpleNamespace(send_message=mock_send_message)
+
+    result = await adapter.send(
+        chat_id="123",
+        content="test message",
+        metadata={"thread_id": "99999", "disable_thread_fallback": True},
+    )
+
+    assert result.success is False
+    assert len(call_log) == 1
+    assert call_log[0]["message_thread_id"] == 99999
+
+
+@pytest.mark.asyncio
 async def test_send_private_dm_topic_uses_direct_messages_topic_id():
     """Private Telegram topics route sends via direct_messages_topic_id."""
     adapter = _make_adapter()
@@ -331,6 +355,40 @@ def test_base_gateway_metadata_marks_telegram_dm_topics_as_reply_fallback():
         "thread_id": "20189",
         "telegram_dm_topic_reply_fallback": True,
         "telegram_reply_to_message_id": "462",
+    }
+
+
+def test_base_gateway_metadata_marks_routed_telegram_profiles_no_fallback():
+    source = SimpleNamespace(
+        platform=Platform.TELEGRAM,
+        chat_type="group",
+        thread_id="20189",
+        agent_profile="shopping",
+    )
+
+    metadata = _thread_metadata_for_source(source, "462")
+
+    assert metadata == {
+        "thread_id": "20189",
+        "disable_thread_fallback": True,
+    }
+
+
+def test_base_gateway_metadata_combines_routed_dm_profile_flags():
+    source = SimpleNamespace(
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        thread_id="20189",
+        agent_profile="shopping",
+    )
+
+    metadata = _thread_metadata_for_source(source, "462")
+
+    assert metadata == {
+        "thread_id": "20189",
+        "telegram_dm_topic_reply_fallback": True,
+        "telegram_reply_to_message_id": "462",
+        "disable_thread_fallback": True,
     }
 
 
@@ -586,6 +644,65 @@ async def test_send_dm_topic_reply_not_found_retry_drops_thread_id():
     assert call_log[1]["reply_to_message_id"] is None
     assert "message_thread_id" not in call_log[1]
     assert "direct_messages_topic_id" not in call_log[1]
+
+
+@pytest.mark.asyncio
+async def test_routed_dm_topic_reply_not_found_does_not_fallback_to_main_chat():
+    """Routed profile DM-topic replies must not drop the topic anchor."""
+    adapter = _make_adapter()
+    call_log = []
+
+    async def mock_send_message(**kwargs):
+        call_log.append(dict(kwargs))
+        raise FakeBadRequest("Message to be replied not found")
+
+    adapter._bot = SimpleNamespace(send_message=mock_send_message)
+
+    result = await adapter.send(
+        chat_id="123",
+        content="anchor disappeared",
+        metadata={
+            "thread_id": "20197",
+            "telegram_dm_topic_reply_fallback": True,
+            "telegram_reply_to_message_id": "462",
+            "disable_thread_fallback": True,
+        },
+    )
+
+    assert result.success is False
+    assert len(call_log) == 1
+    assert call_log[0]["reply_to_message_id"] == 462
+    assert call_log[0]["message_thread_id"] == 20197
+
+
+@pytest.mark.asyncio
+async def test_routed_dm_topic_media_reply_not_found_does_not_fallback_to_main_chat(tmp_path):
+    adapter = _make_adapter()
+    media_path = tmp_path / "report.txt"
+    media_path.write_text("report", encoding="utf-8")
+    call_log = []
+
+    async def mock_send_document(**kwargs):
+        call_log.append(dict(kwargs))
+        raise FakeBadRequest("Message to be replied not found")
+
+    adapter._bot = SimpleNamespace(send_document=mock_send_document)
+
+    result = await adapter.send_document(
+        chat_id="123",
+        file_path=str(media_path),
+        metadata={
+            "thread_id": "20197",
+            "telegram_dm_topic_reply_fallback": True,
+            "telegram_reply_to_message_id": "462",
+            "disable_thread_fallback": True,
+        },
+    )
+
+    assert result.success is False
+    assert len(call_log) == 1
+    assert call_log[0]["reply_to_message_id"] == 462
+    assert call_log[0]["message_thread_id"] == 20197
 
 
 @pytest.mark.asyncio
