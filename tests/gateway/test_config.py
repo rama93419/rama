@@ -372,6 +372,43 @@ class TestLoadGatewayConfig:
             "456": "Therapist mode",
         }
 
+    def test_bridges_discord_mention_exec_approval_from_config_yaml(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        config_path.write_text(
+            "discord:\n"
+            "  mention_exec_approval: true\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.delenv("DISCORD_MENTION_EXEC_APPROVAL", raising=False)
+
+        config = load_gateway_config()
+
+        assert config.platforms[Platform.DISCORD].extra["mention_exec_approval"] is True
+        # Bridged to env var so adapters created without explicit extra also see it.
+        assert os.environ.get("DISCORD_MENTION_EXEC_APPROVAL") == "true"
+
+    def test_env_var_takes_precedence_over_discord_mention_exec_approval(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        config_path.write_text(
+            "discord:\n"
+            "  mention_exec_approval: true\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setenv("DISCORD_MENTION_EXEC_APPROVAL", "false")
+
+        config = load_gateway_config()
+
+        assert config.platforms[Platform.DISCORD].extra["mention_exec_approval"] is True
+        # Env var was set first; load_gateway_config must not overwrite it.
+        # The Discord adapter reads the explicit env var before config extra.
+        assert os.environ["DISCORD_MENTION_EXEC_APPROVAL"] == "false"
+
     def test_bridges_telegram_channel_prompts_from_config_yaml(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()

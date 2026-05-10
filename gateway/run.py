@@ -671,6 +671,59 @@ logger = logging.getLogger(__name__)
 _AGENT_PENDING_SENTINEL = object()
 
 
+def _build_status_thread_metadata(
+    source: SessionSource,
+    progress_thread_id: Optional[str],
+    event_message_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build adapter metadata for status / progress / approval sends.
+
+    Most platforms only need ``thread_id`` for routing.  A few platforms need
+    additional fields:
+
+    - **Telegram**: DM topic fallback metadata preserves replies inside the
+      user's topic when topic-thread routing is active.
+    - **Discord**: when ``discord.mention_exec_approval`` is enabled, the
+      adapter pings the original requester on dangerous-command approval
+      prompts.  The mention is opt-in (default off) and only carried through
+      on Discord platforms; other platforms ignore the requester fields.
+    - **Feishu**: topic-scoped messages must use the reply API with
+      ``reply_in_thread=true``, so the triggering ``event_message_id`` is
+      carried alongside ``thread_id``.
+    """
+    metadata: Dict[str, Any] = {}
+    if progress_thread_id:
+        metadata["thread_id"] = progress_thread_id
+
+    if (
+        progress_thread_id
+        and source.platform == Platform.TELEGRAM
+        and getattr(source, "chat_type", None) == "dm"
+    ):
+        metadata["telegram_dm_topic_reply_fallback"] = True
+        anchor = event_message_id or getattr(source, "message_id", None)
+        if anchor is not None:
+            metadata["telegram_reply_to_message_id"] = str(anchor)
+
+    if source.platform == Platform.DISCORD and not source.is_bot:
+        # Skip the requester ping when the source is itself a bot/webhook —
+        # avoids one bot pinging another on its own message and keeps the
+        # ``<@user_id>`` mention scoped to real human requesters.
+        if source.user_id:
+            metadata["requester_user_id"] = str(source.user_id)
+        if source.user_name:
+            metadata["requester_user_name"] = str(source.user_name)
+
+    if (
+        source.platform == Platform.FEISHU
+        and source.thread_id
+        and event_message_id
+    ):
+        metadata["reply_to_message_id"] = event_message_id
+
+    return metadata or None
+
+
 def _resolve_runtime_agent_kwargs() -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
 
@@ -9438,7 +9491,19 @@ class GatewayRunner:
             _, cleaned = adapter.extract_images(response)
             local_files, _ = adapter.extract_local_files(cleaned)
 
-            _thread_meta = self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
+            reply_anchor = (
+                self._reply_anchor_for_event(event)
+                if hasattr(self, "_reply_anchor_for_event")
+                else _reply_anchor_for_event(event)
+            )
+            if hasattr(self, "_thread_metadata_for_source"):
+                _thread_meta = self._thread_metadata_for_source(event.source, reply_anchor)
+            else:
+                # Some unit tests invoke this helper through the class with a
+                # placeholder object instead of a GatewayRunner instance. Keep
+                # that path equivalent to the old thread-id-only fallback.
+                thread_id = getattr(event.source, "thread_id", None)
+                _thread_meta = {"thread_id": thread_id} if thread_id else None
 
             from gateway.platforms.base import should_send_media_as_audio
 
@@ -14043,17 +14108,9 @@ class GatewayRunner:
         # Bridge sync status_callback → async adapter.send for context pressure
         _status_adapter = self.adapters.get(source.platform)
         _status_chat_id = source.chat_id
-        if source.platform == Platform.FEISHU and source.thread_id and event_message_id:
-            # Feishu topics only keep messages inside the topic when they are
-            # sent via the reply API with reply_in_thread=true. Status/interim,
-            # approval, and stream-consumer paths usually only receive metadata,
-            # so carry the triggering message id as a Feishu-specific fallback.
-            _status_thread_metadata: Optional[Dict[str, Any]] = {
-                "thread_id": _progress_thread_id,
-                "reply_to_message_id": event_message_id,
-            }
-        else:
-            _status_thread_metadata = self._thread_metadata_for_source(source, event_message_id) if _progress_thread_id else None
+        _status_thread_metadata = _build_status_thread_metadata(
+            source, _progress_thread_id, event_message_id
+        )
 
         def _status_callback_sync(event_type: str, message: str) -> None:
             if not _status_adapter or not _run_still_current():
