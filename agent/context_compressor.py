@@ -1046,7 +1046,25 @@ Remove information only if it is clearly obsolete.
 [Update based on new turns; preserve from previous summary]
 
 ## Active State
-[Update to reflect current state based on new turns]"""
+[Update to reflect current state based on new turns]
+
+## Constraints & Preferences
+[Preserve all user preferences, constraints, and coding standards from previous summary]
+
+## Blocked
+[Update based on new turns; preserve blockers from previous summary that are still relevant]
+
+## Pending User Asks
+[Move newly answered requests here; preserve unanswered requests from previous summary]
+
+## Relevant Files
+[Update based on new turns; preserve files from previous summary that are still relevant]
+
+## Remaining Work
+[Update based on new turns; preserve items from previous summary that are still pending]
+
+## Critical Context
+[Preserve critical values, configurations, and context from previous summary; update based on new turns]"""
         else:
             # First compaction: summarize from scratch
             prompt = f"""{_summarizer_preamble}
