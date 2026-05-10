@@ -3925,6 +3925,7 @@ def call_llm(
     """
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
+    original_provider_mode = resolved_provider
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
 
@@ -4178,8 +4179,13 @@ def call_llm(
         )
         # Only try alternative providers when the user didn't explicitly
         # configure this task's provider.  Explicit provider = hard constraint;
-        # auto (the default) = best-effort fallback chain.  (#7559)
-        is_auto = resolved_provider in ("auto", "", None)
+        # auto (the default) = best-effort fallback chain.  For vision calls we
+        # must key this off the ORIGINAL requested mode, not the resolved backend:
+        # resolve_vision_provider_client(auto) returns a concrete provider label
+        # like openrouter/nous/main-provider, and overwriting resolved_provider
+        # with that concrete winner previously disabled the fallback chain after
+        # 429 usage_limit_reached errors (#EMT-152).
+        is_auto = (original_provider_mode if task == "vision" else resolved_provider) in ("auto", "", None)
         if should_fallback and is_auto:
             if _is_payment_error(first_err):
                 reason = "payment error"
@@ -4279,6 +4285,7 @@ async def async_call_llm(
     """
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
+    original_provider_mode = resolved_provider
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
 
@@ -4490,7 +4497,7 @@ async def async_call_llm(
             or _is_connection_error(first_err)
             or _is_rate_limit_error(first_err)
         )
-        is_auto = resolved_provider in ("auto", "", None)
+        is_auto = (original_provider_mode if task == "vision" else resolved_provider) in ("auto", "", None)
         if should_fallback and is_auto:
             if _is_payment_error(first_err):
                 reason = "payment error"
