@@ -44,7 +44,12 @@ class TestRewriteSkillRefsNoop:
         from cron.jobs import rewrite_skill_refs
 
         report = rewrite_skill_refs(consolidated={}, pruned=[])
-        assert report == {"rewrites": [], "jobs_updated": 0, "jobs_scanned": 0}
+        assert report == {
+            "rewrites": [],
+            "jobs_updated": 0,
+            "prompt_warning_jobs": 0,
+            "jobs_scanned": 0,
+        }
 
     def test_jobs_exist_but_map_empty(self, cron_env):
         from cron.jobs import create_job, rewrite_skill_refs
@@ -255,6 +260,137 @@ class TestRewriteSkillRefsMultipleJobs:
         loaded = get_job(job["id"])
         assert loaded["skills"] == ["umbrella"]
         assert loaded["skill"] == "umbrella"
+
+
+class TestRewriteSkillRefsPromptWarnings:
+    """Stale skill mentions in freeform ``prompt`` text are surfaced as
+    warnings (not auto-rewritten). See cron/issues/23398.
+    """
+
+    def test_consolidated_skill_in_prompt_emits_warning(self, cron_env):
+        from cron.jobs import create_job, get_job, rewrite_skill_refs
+
+        job = create_job(
+            prompt="Follow `legacy-skill` as the canonical spec.",
+            schedule="every 1h",
+            skills=["legacy-skill"],
+        )
+        report = rewrite_skill_refs(
+            consolidated={"legacy-skill": "umbrella-skill"},
+            pruned=[],
+        )
+
+        assert report["jobs_updated"] == 1
+        assert report["prompt_warning_jobs"] == 1
+        entry = report["rewrites"][0]
+        # Structural rewrite still happens
+        assert entry["after"] == ["umbrella-skill"]
+        # Prompt is NOT auto-rewritten — only a warning is recorded
+        loaded = get_job(job["id"])
+        assert "legacy-skill" in loaded["prompt"]
+        # Warning carries name, forwarding target, and occurrence count
+        assert entry["prompt_warnings"] == [
+            {"name": "legacy-skill", "target": "umbrella-skill", "count": 1},
+        ]
+
+    def test_pruned_skill_in_prompt_emits_warning_with_no_target(self, cron_env):
+        from cron.jobs import create_job, rewrite_skill_refs
+
+        create_job(
+            prompt="The `stale` skill explains the canonical flow.",
+            schedule="every 1h",
+            skills=["stale"],
+        )
+        report = rewrite_skill_refs(consolidated={}, pruned=["stale"])
+
+        assert report["prompt_warning_jobs"] == 1
+        entry = report["rewrites"][0]
+        assert entry["prompt_warnings"] == [
+            {"name": "stale", "target": None, "count": 1},
+        ]
+
+    def test_warning_emitted_even_when_structured_field_already_clean(self, cron_env):
+        """Job has no structural reference to the old skill, but its
+        prompt does. We still want to warn so the human can clean it up.
+        """
+        from cron.jobs import create_job, rewrite_skill_refs
+
+        create_job(
+            prompt="Use `legacy-skill` for parsing — the old behavior.",
+            schedule="every 1h",
+            skills=["umbrella-skill"],
+        )
+        report = rewrite_skill_refs(
+            consolidated={"legacy-skill": "umbrella-skill"},
+            pruned=[],
+        )
+
+        # No structural change, but a warning-only entry is reported.
+        assert report["jobs_updated"] == 0
+        assert report["prompt_warning_jobs"] == 1
+        assert len(report["rewrites"]) == 1
+        entry = report["rewrites"][0]
+        assert entry["mapped"] == {}
+        assert entry["dropped"] == []
+        assert entry["prompt_warnings"][0]["name"] == "legacy-skill"
+        assert entry["prompt_warnings"][0]["target"] == "umbrella-skill"
+
+    def test_word_boundary_does_not_false_match_substring(self, cron_env):
+        """``legacy`` should NOT match inside ``my-legacy-skill`` or
+        ``legacy_v2`` — those are different tokens that just share a
+        prefix/embedded substring."""
+        from cron.jobs import create_job, rewrite_skill_refs
+
+        create_job(
+            prompt="See my-legacy-skill and legacy_v2 for details.",
+            schedule="every 1h",
+            skills=["unrelated"],
+        )
+        report = rewrite_skill_refs(consolidated={"legacy": "umbrella"}, pruned=[])
+
+        assert report["prompt_warning_jobs"] == 0
+        assert report["rewrites"] == []
+
+    def test_word_boundary_matches_tokenized_forms(self, cron_env):
+        """Bare, backtick-wrapped, quoted, and trailing-punctuation forms
+        should all count as a real mention."""
+        from cron.jobs import create_job, rewrite_skill_refs
+
+        prompt = (
+            "legacy is the old way. "
+            "Follow `legacy` as the canonical spec. "
+            "Quote 'legacy' for backwards compat. "
+            "End with legacy."
+        )
+        create_job(prompt=prompt, schedule="every 1h", skills=[])
+        report = rewrite_skill_refs(consolidated={"legacy": "umbrella"}, pruned=[])
+
+        assert report["prompt_warning_jobs"] == 1
+        entry = report["rewrites"][0]
+        assert entry["prompt_warnings"] == [
+            {"name": "legacy", "target": "umbrella", "count": 4},
+        ]
+
+    def test_multiple_stale_refs_in_same_prompt(self, cron_env):
+        from cron.jobs import create_job, rewrite_skill_refs
+
+        create_job(
+            prompt="Use `old-a` first, then fall back to `old-b`. Avoid `gone`.",
+            schedule="every 1h",
+            skills=["old-a", "old-b"],
+        )
+        report = rewrite_skill_refs(
+            consolidated={"old-a": "umbrella", "old-b": "umbrella"},
+            pruned=["gone"],
+        )
+
+        entry = report["rewrites"][0]
+        # Sorted by name for stable rendering
+        assert entry["prompt_warnings"] == [
+            {"name": "gone", "target": None, "count": 1},
+            {"name": "old-a", "target": "umbrella", "count": 1},
+            {"name": "old-b", "target": "umbrella", "count": 1},
+        ]
 
 
 class TestRewriteSkillRefsPersistence:
