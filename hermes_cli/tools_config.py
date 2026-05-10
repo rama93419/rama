@@ -521,6 +521,11 @@ TOOLSET_ENV_REQUIREMENTS = {
 
 # ─── Post-Setup Hooks ─────────────────────────────────────────────────────────
 
+def _cua_driver_cmd() -> str:
+    """Return the cua-driver executable name/path, honoring non-empty overrides."""
+    return os.environ.get("HERMES_CUA_DRIVER_CMD", "").strip() or "cua-driver"
+
+
 def _run_post_setup(post_setup_key: str):
     """Run post-setup hooks for tools that need extra installation steps."""
     import shutil
@@ -666,15 +671,16 @@ def _run_post_setup(post_setup_key: str):
         if _plat.system() != "Darwin":
             _print_warning("    Computer Use (cua-driver) is macOS-only; skipping.")
             return
-        if shutil.which("cua-driver"):
+        driver_cmd = _cua_driver_cmd()
+        if shutil.which(driver_cmd):
             try:
                 version = subprocess.run(
-                    ["cua-driver", "--version"],
+                    [driver_cmd, "--version"],
                     capture_output=True, text=True, timeout=5,
                 ).stdout.strip()
-                _print_success(f"    cua-driver already installed: {version or 'unknown version'}")
+                _print_success(f"    {driver_cmd} already installed: {version or 'unknown version'}")
             except Exception:
-                _print_success("    cua-driver already installed.")
+                _print_success(f"    {driver_cmd} already installed.")
             _print_info("    Grant macOS permissions if not done yet:")
             _print_info("      System Settings > Privacy & Security > Accessibility")
             _print_info("      System Settings > Privacy & Security > Screen Recording")
@@ -691,8 +697,8 @@ def _run_post_setup(post_setup_key: str):
                 "libs/cua-driver/scripts/install.sh)\""
             )
             result = subprocess.run(install_cmd, shell=True, timeout=300)
-            if result.returncode == 0 and shutil.which("cua-driver"):
-                _print_success("    cua-driver installed.")
+            if result.returncode == 0 and shutil.which(driver_cmd):
+                _print_success(f"    {driver_cmd} installed.")
                 _print_info("    IMPORTANT — grant macOS permissions now:")
                 _print_info("      System Settings > Privacy & Security > Accessibility")
                 _print_info("      System Settings > Privacy & Security > Screen Recording")
@@ -1439,7 +1445,7 @@ _POST_SETUP_INSTALLED: dict = {
     # entry when (a) the post_setup is the ONLY install side-effect for
     # a no-key provider, and (b) an installed-state check is cheap and
     # doesn't trigger a heavy import.
-    "cua_driver": lambda: bool(shutil.which("cua-driver")),
+    "cua_driver": lambda: bool(shutil.which(_cua_driver_cmd())),
 }
 
 
