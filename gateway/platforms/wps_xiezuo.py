@@ -859,8 +859,8 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
         message = event.get("message", {})
         chat_id = chat.get("id", "") if isinstance(chat, dict) else ""
         message_id = message.get("id", "") if isinstance(message, dict) else ""
-        if topic == MESSAGE_TOPIC and chat_id and message_id:
-            await self._add_thinking_reaction(chat_id, message_id)
+        if topic == MESSAGE_TOPIC and chat_id:
+            await self._send_acknowledgement(chat_id, message_id)
 
         if self._should_handle_event(event):
             await self._dispatch_inbound(event)
@@ -919,34 +919,33 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
         self._ws_session = None
         self._ws_is_websockets_lib = False
 
-    async def _add_thinking_reaction(self, chat_id: str, message_id: str) -> None:
-        """Add 'thinking' reaction to acknowledge message receipt."""
-        logger.info("WPS: _add_thinking_reaction called chat_id=%s msg_id=%s client=%s",
-                    chat_id, message_id, bool(self._wps_client))
-        if not self._wps_client or not chat_id or not message_id:
+    async def _send_acknowledgement(self, chat_id: str, message_id: str) -> None:
+        """Send thinking reaction + short acknowledgement to indicate processing."""
+        if not self._wps_client or not chat_id:
             return
+        # Add reaction emoji
+        if message_id:
+            try:
+                result = await self._wps_client.request(
+                    "POST",
+                    f"/v7/chats/{chat_id}/messages/{message_id}/reactions/create",
+                    json={"reaction_type": "emoji_busy"},
+                )
+                logger.info("WPS: add thinking reaction result: %s", result)
+            except Exception as exc:
+                logger.warning("WPS: add thinking reaction failed: %s", exc)
+        # Also send a short acknowledgement message
         try:
-            result = await self._wps_client.request(
-                "POST",
-                f"/v7/chats/{chat_id}/messages/{message_id}/reactions/create",
-                json={"reaction_type": "emoji_busy"},
+            body = self._build_send_body(
+                receiver_type="chat",
+                receiver_id=chat_id,
+                msg_type="text",
+                content=json.dumps({"text": {"content": "收到，正在思考...", "type": "text"}}),
             )
-            logger.info("WPS: add thinking reaction result: %s", result)
+            await self._wps_client.request("POST", "/v7/messages/create", json=body)
+            logger.info("WPS: sent acknowledgement to chat %s", chat_id)
         except Exception as exc:
-            logger.warning("WPS: add thinking reaction failed: %s", exc)
-
-    async def _remove_thinking_reaction(self, chat_id: str, message_id: str) -> None:
-        """Remove 'thinking' reaction after reply is sent."""
-        if not self._wps_client or not chat_id or not message_id:
-            return
-        try:
-            await self._wps_client.request(
-                "POST",
-                f"/v7/chats/{chat_id}/messages/{message_id}/reactions/delete",
-                json={"reaction_type": "emoji_busy"},
-            )
-        except Exception:
-            pass
+            logger.warning("WPS: send acknowledgement failed: %s", exc)
 
     async def send(
         self,
@@ -970,17 +969,24 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
             receiver_type=receiver_type,
             receiver_id=receiver_id,
             msg_type="text",
-            content=json.dumps({"text": {"content": content, "type": "markdown"}}),
+            content=json.dumps({"text": {"content": content, "type": "text"}}),
         )
 
         try:
             result = await self._wps_client.request("POST", "/v7/messages/create", json=body)
             # Remove thinking reaction after successful reply
             if metadata and isinstance(metadata, dict):
-                await self._remove_thinking_reaction(
-                    metadata.get("chat_id", chat_id),
-                    metadata.get("message_id", reply_to or ""),
-                )
+                mid = metadata.get("message_id", reply_to or "")
+                cid = metadata.get("chat_id", chat_id)
+                if mid and cid:
+                    try:
+                        await self._wps_client.request(
+                            "POST",
+                            f"/v7/chats/{cid}/messages/{mid}/reactions/delete",
+                            json={"reaction_type": "emoji_busy"},
+                        )
+                    except Exception:
+                        pass
             return SendResult(
                 success=True,
                 message_id=result.get("data", {}).get("message_id", ""),
