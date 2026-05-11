@@ -587,7 +587,6 @@ PLATFORM_HINTS = {
         "in your response. Images (.jpg, .png, .webp) are uploaded and displayed "
         "inline, and other files arrive as downloadable attachments."
     ),
-    ),
 }
 
 # ---------------------------------------------------------------------------
