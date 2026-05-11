@@ -707,6 +707,7 @@ def _resolve_runtime_agent_kwargs() -> dict:
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
+        "default_headers": runtime.get("default_headers"),
     }
 
 
@@ -747,6 +748,7 @@ def _try_resolve_fallback_provider() -> dict | None:
                     "command": runtime.get("command"),
                     "args": list(runtime.get("args") or []),
                     "credential_pool": runtime.get("credential_pool"),
+                    "default_headers": runtime.get("default_headers"),
                     "model": entry.get("model"),
                 }
             except Exception as fb_exc:
@@ -1881,6 +1883,7 @@ class GatewayRunner:
             "command": runtime_kwargs.get("command"),
             "args": list(runtime_kwargs.get("args") or []),
             "credential_pool": runtime_kwargs.get("credential_pool"),
+            "default_headers": runtime_kwargs.get("default_headers"),
         }
         route = {
             "model": model,
