@@ -969,7 +969,7 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
             receiver_type=receiver_type,
             receiver_id=receiver_id,
             msg_type="text",
-            content=json.dumps({"text": {"content": content, "type": "text"}}),
+            content=json.dumps({"text": {"content": content, "type": "markdown"}}),
         )
 
         try:
