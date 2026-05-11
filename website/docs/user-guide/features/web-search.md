@@ -23,6 +23,7 @@ Both are configured through a single backend selection. Providers are chosen via
 | **Tavily** | `TAVILY_API_KEY` | ✔ | ✔ | ✔ | 1 000 searches/mo |
 | **Exa** | `EXA_API_KEY` | ✔ | ✔ | — | 1 000 searches/mo |
 | **Parallel** | `PARALLEL_API_KEY` | ✔ | ✔ | — | Paid |
+| **Brave Search** | `BRAVE_API_KEY` | ✔ | — | — | 2 000 searches/mo |
 
 **Per-capability split:** you can use different providers for search and extract independently — for example SearXNG (free) for search and Firecrawl for extract. See [Per-capability configuration](#per-capability-configuration) below.
 
@@ -230,6 +231,49 @@ With this config, Hermes uses SearXNG for all search queries and Firecrawl for U
 
 ---
 
+### Brave Search
+
+Brave Search uses its own independent web index - not Google or Bing - making it a **privacy-focused** alternative with a **free tier (2,000 queries/month)**.
+
+Brave Search is **search-only** - `web_extract` and `web_crawl` require a separate extract provider (default: Firecrawl).
+
+#### Setup
+
+**1. Get a free API key:**
+
+Go to [api.search.brave.com/app/keys](https://api.search.brave.com/app/keys) and create an account. The free tier provides 2,000 queries/month with no credit card required.
+
+**2. Set your API key:**
+
+```bash
+# ~/.hermes/.env
+BRAVE_API_KEY=your-key-here
+```
+
+**3. Select Brave as your search backend:**
+
+```yaml
+# ~/.hermes/config.yaml
+web:
+  search_backend: brave
+```
+
+Or select it via the interactive setup:
+
+```bash
+hermes tools
+# Choose: Web Search -> Brave Search
+```
+
+**Per-capability config example** - Brave for search, Firecrawl for extract:
+
+```yaml
+web:
+  search_backend: brave
+  extract_backend: firecrawl
+```
+
+
 ### Tavily
 
 AI-optimised search, extract, and crawl with a generous free tier.
@@ -343,7 +387,7 @@ This prints the active backend and its status:
 ### `web_search` returns `{"success": false}`
 
 - Check `SEARXNG_URL` is reachable: `curl -s "http://localhost:8888/search?q=test&format=json"`
-- If you get HTTP 403, JSON format is disabled — add `json` to the `formats` list in `settings.yml` and restart
+- If you get HTTP 403, JSON format is disabled - add `json` to the `formats` list in `settings.yml` and restart
 - If you get a connection error, the container may not be running: `docker ps | grep searxng`
 
 ### `web_extract` says "search-only backend"
