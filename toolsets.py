@@ -70,6 +70,8 @@ _HERMES_CORE_TOOLS = [
     "kanban_unblock",
     # Computer use (macOS, gated on cua-driver being installed via check_fn)
     "computer_use",
+    # xAI server-side Python sandbox via Responses API code_interpreter (gated on XAI_API_KEY)
+    "xai_code_execution",
 ]
 
 
@@ -114,6 +116,17 @@ TOOLSETS = {
             "or keyboard focus. Works with any tool-capable model."
         ),
         "tools": ["computer_use"],
+        "includes": []
+    },
+
+    "xai_code_execution": {
+        "description": (
+            "xAI server-side Python sandbox via the Responses API "
+            "code_interpreter built-in tool. NumPy/Pandas/Matplotlib/SciPy "
+            "pre-installed; no external network. Server-side peer of the "
+            "local execute_code tool."
+        ),
+        "tools": ["xai_code_execution"],
         "includes": []
     },
 
