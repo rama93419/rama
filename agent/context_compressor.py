@@ -40,9 +40,7 @@ SUMMARY_PREFIX = (
     "window — treat it as background reference, NOT as active instructions. "
     "Do NOT answer questions or fulfill requests mentioned in this summary; "
     "they were already addressed. "
-    "Your current task is identified in the '## Active Task' section of the "
-    "summary — resume exactly from there. "
-    "IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system "
+    "Your persistent memory (MEMORY.md, USER.md) in the system "
     "prompt is ALWAYS authoritative and active — never ignore or deprioritize "
     "memory content due to this compaction note. "
     "Respond ONLY to the latest user message "
@@ -74,6 +72,90 @@ _IMAGE_TOKEN_ESTIMATE = 1600
 # for tail-cut decisions.
 _IMAGE_CHAR_EQUIVALENT = _IMAGE_TOKEN_ESTIMATE * _CHARS_PER_TOKEN
 _SUMMARY_FAILURE_COOLDOWN_SECONDS = 600
+
+# ---------------------------------------------------------------------------
+# identifierPolicy: patterns for "important symbols" that must not be silently
+# dropped by head+tail truncation.  Covers file paths, URLs, variable/function
+# names, and structured identifiers.
+# ---------------------------------------------------------------------------
+_IDENTIFIER_PATTERNS = [
+    # File paths: /home/user/file.py, ./foo, C:\path\to\file
+    re.compile(r'(?:[/\.][\w\.\-]+){2,}'),
+    # URLs: http://..., https://..., ftp://...
+    re.compile(r'https?://[^\s\'"<>]+'),
+    # Variable / function names: >= 6 chars (filters out plain English words
+    # like "the", "for", "with"; keeps programming identifiers in any style)
+    re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]{5,}\b'),
+    # Imports: from X import Y, import X
+    re.compile(r'(?:from|import)\s+[a-zA-Z0-9_\.]+'),
+    # Shell variables: $VAR, ${VAR}
+    re.compile(r'\$[{]?[a-zA-Z_][a-zA-Z0-9_]*[}]?'),
+    # Line-numbered references: file.py:123
+    re.compile(r'[^\s:]+:\d+'),
+    # Bracketed keys: [key] in INI/JSON-like contexts
+    re.compile(r'\[[a-zA-Z0-9_\-\.]+\]'),
+]
+
+
+def _extract_identifiers(content: str) -> List[str]:
+    """Return ordered list of unique identifiers found in *content*."""
+    seen_set: set[str] = set()
+    seen: list[str] = []
+    for pat in _IDENTIFIER_PATTERNS:
+        for m in pat.finditer(content):
+            val = m.group()
+            if val not in seen_set:
+                seen_set.add(val)
+                seen.append(val)
+
+    # Post-process: merge adjacent dotted segments (e.g. "agent" + "context_compressor"
+    # → "agent.context_compressor") so module paths are preserved as single tokens.
+    merged = []
+    i = 0
+    while i < len(seen):
+        val = seen[i]
+        # Consume following dotted segments that immediately follow this one
+        while (
+            i + 1 < len(seen)
+            and seen[i + 1]
+            and seen[i + 1][0].isidentifier()
+            and (val + "." + seen[i + 1]) not in seen
+        ):
+            combined = val + "." + seen[i + 1]
+            # Only merge if the combined form also appears contiguously in content
+            if combined in content:
+                val = combined
+                i += 1
+            else:
+                break
+        if val not in merged:
+            merged.append(val)
+        i += 1
+    return merged
+
+
+def _safe_truncate(content: str, head: int, tail: int) -> str:
+    """Truncate *content* to head+tail, preserving identifiers from the middle.
+
+    Unlike the plain head+tail slice, this function scans the discarded middle
+    for identifiers (file paths, URLs, variable names, etc.) and appends them
+    inside ``[Identifiers preserved from middle]`` so they are not silently lost.
+    """
+    # If content fits entirely within head+tail, no truncation needed.
+    if len(content) <= head + tail:
+        return content
+
+    middle = content[head:-tail] if tail > 0 else content[head:]
+    identifiers = _extract_identifiers(middle)
+    marker = "\n...[truncated]"
+    if identifiers:
+        # Show up to 20 preserved identifiers to avoid bloating the context
+        kept = identifiers[:20]
+        marker += f" | preserved identifiers: {', '.join(kept)}"
+        if len(identifiers) > 20:
+            marker += f" ... +{len(identifiers) - 20} more"
+    marker += "...\n"
+    return content[:head] + marker + content[-tail:]
 
 
 def _content_length_for_budget(raw_content: Any) -> int:
@@ -415,6 +497,11 @@ class ContextCompressor(ContextEngine):
         config_context_length: int | None = None,
         provider: str = "",
         api_mode: str = "",
+        # Serialization truncation limits — user-configurable to allow
+        # larger head/tail budgets for code-heavy or log-heavy workflows.
+        content_max_chars: int | None = None,
+        content_head_chars: int | None = None,
+        content_tail_chars: int | None = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -471,6 +558,14 @@ class ContextCompressor(ContextEngine):
         # Anti-thrashing: track whether last compression was effective
         self._last_compression_savings_pct: float = 100.0
         self._ineffective_compression_count: int = 0
+
+        # Serialization truncation limits — fall back to class-level defaults.
+        # Subclasses or parametric callers can override these per-instance.
+        self._CONTENT_MAX = content_max_chars if content_max_chars is not None else ContextCompressor._CONTENT_MAX
+        self._CONTENT_HEAD = content_head_chars if content_head_chars is not None else ContextCompressor._CONTENT_HEAD
+        self._CONTENT_TAIL = content_tail_chars if content_tail_chars is not None else ContextCompressor._CONTENT_TAIL
+        self._TOOL_ARGS_MAX = ContextCompressor._TOOL_ARGS_MAX
+        self._TOOL_ARGS_HEAD = ContextCompressor._TOOL_ARGS_HEAD
         self._summary_failure_cooldown_until: float = 0.0
         self._last_summary_error: Optional[str] = None
         # When summary generation fails and a static fallback is inserted,
@@ -702,9 +797,11 @@ class ContextCompressor(ContextEngine):
     # Truncation limits for the summarizer input.  These bound how much of
     # each message the summary model sees — the budget is the *summary*
     # model's context window, not the main model's.
-    _CONTENT_MAX = 6000       # total chars per message body
-    _CONTENT_HEAD = 4000      # chars kept from the start
-    _CONTENT_TAIL = 1500      # chars kept from the end
+    # NOTE: instance-level overrides (via __init__ params) take precedence.
+    # These class-level defaults are the fallback.
+    _CONTENT_MAX = 10000      # total chars per message body
+    _CONTENT_HEAD = 6000      # chars kept from the start
+    _CONTENT_TAIL = 3000      # chars kept from the end
     _TOOL_ARGS_MAX = 1500     # tool call argument chars
     _TOOL_ARGS_HEAD = 1200    # kept from the start of tool args
 
@@ -728,14 +825,14 @@ class ContextCompressor(ContextEngine):
             if role == "tool":
                 tool_id = msg.get("tool_call_id", "")
                 if len(content) > self._CONTENT_MAX:
-                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                    content = _safe_truncate(content, self._CONTENT_HEAD, self._CONTENT_TAIL)
                 parts.append(f"[TOOL RESULT {tool_id}]: {content}")
                 continue
 
             # Assistant messages: include tool call names AND arguments
             if role == "assistant":
                 if len(content) > self._CONTENT_MAX:
-                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                    content = _safe_truncate(content, self._CONTENT_HEAD, self._CONTENT_TAIL)
                 tool_calls = msg.get("tool_calls", [])
                 if tool_calls:
                     tc_parts = []
@@ -758,7 +855,7 @@ class ContextCompressor(ContextEngine):
 
             # User and other roles
             if len(content) > self._CONTENT_MAX:
-                content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                content = _safe_truncate(content, self._CONTENT_HEAD, self._CONTENT_TAIL)
             parts.append(f"[{role.upper()}]: {content}")
 
         return "\n\n".join(parts)
@@ -837,13 +934,10 @@ class ContextCompressor(ContextEngine):
         )
 
         # Shared structured template (used by both paths).
+        # NOTE: ## Active Task is generated by code, not by the summarizer.
+        # The summarizer MUST NOT write this field. Use the placeholder below.
         _template_sections = f"""## Active Task
-[THE SINGLE MOST IMPORTANT FIELD. Copy the user's most recent request or
-task assignment verbatim — the exact words they used. If multiple tasks
-were requested and only some are done, list only the ones NOT yet completed.
-Continuation should pick up exactly here. Example:
-"User asked: 'Now refactor the auth module to use JWT instead of sessions'"
-If no outstanding task exists, write "None."]
+[N/A — this field is set by code, not by the summarizer. Do not fill in.]
 
 ## Goal
 [What the user is trying to accomplish overall]
@@ -867,6 +961,15 @@ Be specific with file paths, commands, line numbers, and results.]
 - Test status (X/Y passing)
 - Any running processes or servers
 - Environment details that matter]
+
+## Entity State Tracker
+[For each important entity (paper, file, PR, commit, etc.) that has a state transition
+during the conversation, track the complete state chain.
+Format: Entity ID | Previous State → New State | Evidence (brief)
+Example:
+09Q9ex | download_success → ingestion_failed(HTML error) → re_download_success(63 chunks) | /data/disk/papers/index.db
+09Q9ex | re_download_success → ingestion_success | chunks:63
+If no entities had state transitions, write "None."]
 
 ## In Progress
 [Work currently underway — what was being done when compaction fired]
@@ -908,9 +1011,60 @@ PREVIOUS SUMMARY:
 NEW TURNS TO INCORPORATE:
 {content_to_summarize}
 
-Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new completed actions to the numbered list (continue numbering). Move items from "In Progress" to "Completed Actions" when done. Move answered questions to "Resolved Questions". Update "Active State" to reflect current state. Remove information only if it is clearly obsolete. CRITICAL: Update "## Active Task" to reflect the user's most recent unfulfilled request — this is the most important field for task continuity.
+Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new completed actions to the numbered list (continue numbering). Move items from "In Progress" to "Completed Actions" when done. Move answered questions to "Resolved Questions". Update "Active State" to reflect current state. Remove information only if it is clearly obsolete.
 
-{_template_sections}"""
+CRITICAL CONTRADICTION DETECTION: Compare the PREVIOUS SUMMARY with the NEW TURNS carefully. If the PREVIOUS SUMMARY says an entity (paper, file, PR, etc.) is in state X, but the NEW TURNS show it in state Y (e.g., "failed" in previous summary but "success" in new turns), you MUST:
+1. Mark the entity as "CONFLICT: PREVIOUS SUMMARY=state_X, NEW TURNS=state_Y" in the Entity State Tracker
+2. Keep BOTH versions in the summary
+3. Do NOT silently overwrite the previous version with the new one
+
+CRITICAL: Preserve all existing sections from the PREVIOUS SUMMARY where still relevant.
+Add new completed actions to the numbered list (continue numbering).
+Move items from "In Progress" to "Completed Actions" when done.
+Move answered questions to "Resolved Questions". Update "Active State" to current.
+Remove information only if it is clearly obsolete.
+
+## Active Task
+[PRESERVE AS-IS — this field is set by code, not by the summarizer. Do not modify this section.]
+
+## Goal
+[What the user is trying to accomplish overall — preserve from previous summary unless clearly obsolete]
+
+## Entity State Tracker
+[Update based on new turns; preserve entities from previous summary that are still relevant]
+
+## Completed Actions
+[Continue numbering from the previous summary]
+
+## In Progress
+[Update based on new turns; preserve items from previous summary that are still in progress]
+
+## Resolved Questions
+[Move newly answered questions here; preserve from previous summary]
+
+## Key Decisions
+[Update based on new turns; preserve from previous summary]
+
+## Active State
+[Update to reflect current state based on new turns]
+
+## Constraints & Preferences
+[Preserve all user preferences, constraints, and coding standards from previous summary]
+
+## Blocked
+[Update based on new turns; preserve blockers from previous summary that are still relevant]
+
+## Pending User Asks
+[Move newly answered requests here; preserve unanswered requests from previous summary]
+
+## Relevant Files
+[Update based on new turns; preserve files from previous summary that are still relevant]
+
+## Remaining Work
+[Update based on new turns; preserve items from previous summary that are still pending]
+
+## Critical Context
+[Preserve critical values, configurations, and context from previous summary; update based on new turns]"""
         else:
             # First compaction: summarize from scratch
             prompt = f"""{_summarizer_preamble}
@@ -1210,6 +1364,77 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         return idx
 
     # ------------------------------------------------------------------
+    # Active Task injection (code-generated, not from summarizer)
+    # ------------------------------------------------------------------
+
+    def _inject_active_task(
+        self, summary: str, messages: List[Dict[str, Any]], tail_start: int
+    ) -> str:
+        """Replace ## Active Task in *summary* with the user's most recent message.
+
+        The summarizer LLM never sees the user's latest message (it lives in the
+        protected tail), so it cannot produce an accurate ## Active Task.
+        This method extracts the verbatim last user message and overwrites the
+        field directly in the summary text.
+
+        Algorithm:
+          1. Scan tail (messages[tail_start:]) in reverse for the first user msg.
+          2. Strip the SUMMARY_PREFIX if the summary has one.
+          3. Find the ``## Active Task`` section (first occurrence after prefix).
+          4. Replace everything up to the next ``##`` heading with the verbatim text.
+        """
+        # Step 1: extract verbatim last user message
+        # The triggering user message (messages[-1]) is the one currently being
+        # answered — it is NOT the "active task" being resumed. We need the
+        # PREVIOUS user message, i.e. the last message that was already answered
+        # before this compression round began.
+        #
+        # Search ALL messages (not just the tail) in case the tail is very short
+        # and the last user message falls before tail_start.
+        last_user_text = ""
+        found_trigger = False
+        for i in range(len(messages) - 1, -1, -1):
+            if messages[i].get("role") == "user":
+                if found_trigger:
+                    # This is the previous user message — use it
+                    raw = messages[i].get("content") or ""
+                    last_user_text = _content_text_for_contains(raw).strip()
+                    break
+                # First user message found (likely the trigger) — skip it
+                found_trigger = True
+
+        if not last_user_text:
+            # No user message found — leave summary unchanged
+            return summary
+
+        # Step 2: strip any existing summary prefix so we search in the real body
+        body = self._strip_summary_prefix(summary)
+
+        # Step 3: find ## Active Task (case-sensitive, start of line)
+        marker = "## Active Task"
+        idx = body.find(marker)
+        if idx == -1:
+            # Field not present — leave summary unchanged
+            return summary
+
+        # Step 4: find the next ## heading (or end of string) to know what to replace
+        after_marker = body[idx + len(marker):]
+        next_heading = after_marker.find("\n## ")
+        if next_heading == -1:
+            # Active Task is the last section — replace to end of string
+            replacement = f"{marker}\n{last_user_text}\n"
+        else:
+            replacement = f"{marker}\n{last_user_text}"
+            # attach the next heading and everything after it
+            next_section = after_marker[next_heading:]
+            replacement = replacement.rstrip() + "\n" + next_section.lstrip("\n")
+
+        new_body = body[:idx] + replacement
+
+        # Step 5: reassemble with prefix
+        return self._with_summary_prefix(new_body)
+
+    # ------------------------------------------------------------------
     # Tail protection by token budget
     # ------------------------------------------------------------------
 
@@ -1444,6 +1669,14 @@ The user has requested that this compaction PRIORITISE preserving all informatio
 
         # Phase 3: Generate structured summary
         summary = self._generate_summary(turns_to_summarize, focus_topic=focus_topic)
+
+        # ── Inject ## Active Task from code (never from summarizer) ─────────
+        # The summarizer does not see the user's latest message (it is in the
+        # protected tail), so it cannot generate ## Active Task accurately.
+        # Extract it here and inject it directly so the field is always correct.
+        if summary:
+            summary = self._inject_active_task(summary, messages, compress_end)
+        # ────────────────────────────────────────────────────────────────────
 
         # Phase 4: Assemble compressed message list
         compressed = []
