@@ -2231,9 +2231,15 @@ class AIAgent:
             if not self.quiet_mode:
                 logger.info("Using context engine: %s", _selected_engine.name)
         else:
+            from agent.context_compressor import resolve_compression_threshold
+            _resolved_threshold = resolve_compression_threshold(
+                model=self.model,
+                provider=self.provider,
+                config=_compression_cfg,
+            )
             self.context_compressor = ContextCompressor(
                 model=self.model,
-                threshold_percent=compression_threshold,
+                threshold_percent=_resolved_threshold,
                 protect_first_n=3,
                 protect_last_n=compression_protect_last,
                 summary_target_ratio=compression_target_ratio,
@@ -2244,6 +2250,7 @@ class AIAgent:
                 config_context_length=_config_context_length,
                 provider=self.provider,
                 api_mode=self.api_mode,
+                compression_config=_compression_cfg,
             )
         self.compression_enabled = compression_enabled
 
@@ -2364,7 +2371,11 @@ class AIAgent:
 
         if not self.quiet_mode:
             if compression_enabled:
-                print(f"📊 Context limit: {self.context_compressor.context_length:,} tokens (compress at {int(compression_threshold*100)}% = {self.context_compressor.threshold_tokens:,})")
+                # Use the compressor's resolved threshold (may differ from the
+                # global compression.threshold when per-model/per-provider
+                # overrides apply — issue #18733).
+                _display_pct = int(self.context_compressor.threshold_percent * 100)
+                print(f"📊 Context limit: {self.context_compressor.context_length:,} tokens (compress at {_display_pct}% = {self.context_compressor.threshold_tokens:,})")
             else:
                 print(f"📊 Context limit: {self.context_compressor.context_length:,} tokens (auto-compression disabled)")
 
@@ -2651,6 +2662,11 @@ class AIAgent:
                 provider=self.provider,
                 api_mode=self.api_mode,
             )
+            # Ordering invariant (#18733): re_resolve_threshold() reads
+            # self.model and self.provider from the compressor, which the
+            # update_model() call just rewrote. Reordering would resolve
+            # against the OLD pair. Keep this immediately after update_model.
+            self.context_compressor.re_resolve_threshold()
 
         # ── Invalidate cached system prompt so it rebuilds next turn ──
         self._cached_system_prompt = None
@@ -8585,6 +8601,8 @@ class AIAgent:
                     api_key=getattr(self, "api_key", ""),
                     provider=self.provider,
                 )
+                # Ordering invariant (#18733): see comment at switch_model().
+                self.context_compressor.re_resolve_threshold()
 
             self._emit_status(
                 f"🔄 Primary model failed — switching to fallback: "
@@ -8664,6 +8682,8 @@ class AIAgent:
                 api_key=rt["compressor_api_key"],
                 provider=rt["compressor_provider"],
             )
+            # Ordering invariant (#18733): see comment at switch_model().
+            cc.re_resolve_threshold()
 
             # ── Reset fallback chain for the new turn ──
             self._fallback_activated = False
