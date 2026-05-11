@@ -822,7 +822,7 @@ def _cleanup_gateway_service(name: str, profile_dir: Path) -> None:
     old_home = os.environ.get("HERMES_HOME")
     try:
         os.environ["HERMES_HOME"] = str(profile_dir)
-        from hermes_cli.gateway import get_service_name, get_launchd_plist_path
+        from hermes_cli.gateway import get_service_name, get_launchd_plist_path, launchd_uninstall
 
         if _platform.system() == "Linux":
             svc_name = get_service_name()
@@ -844,14 +844,22 @@ def _cleanup_gateway_service(name: str, profile_dir: Path) -> None:
                 print(f"✓ Service {svc_name} removed")
 
         elif _platform.system() == "Darwin":
-            plist_path = get_launchd_plist_path()
-            if plist_path.exists():
-                subprocess.run(
-                    ["launchctl", "unload", str(plist_path)],
-                    capture_output=True, check=False, timeout=10,
-                )
-                plist_path.unlink(missing_ok=True)
-                print(f"✓ Launchd service removed")
+            user_plist = get_launchd_plist_path(system=False)
+            daemon_plist = get_launchd_plist_path(system=True)
+
+            if user_plist.exists():
+                launchd_uninstall(system=False)
+                print("✓ Launchd service removed")
+
+            if daemon_plist.exists():
+                if os.geteuid() != 0:  # windows-footgun: ok — macOS launchd profile cleanup, guarded by Darwin branch
+                    print(
+                        f"⚠ System LaunchDaemon exists at {daemon_plist} "
+                        "but needs sudo to remove"
+                    )
+                else:
+                    launchd_uninstall(system=True)
+                    print("✓ System LaunchDaemon removed")
     except Exception as e:
         print(f"⚠ Service cleanup: {e}")
     finally:

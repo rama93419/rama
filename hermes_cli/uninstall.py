@@ -188,19 +188,37 @@ def uninstall_gateway_service():
         except Exception as e:
             log_warn(f"Could not check systemd gateway services: {e}")
 
-    # 3. macOS: uninstall launchd plist
+    # 3. macOS: uninstall launchd services (both user agent and system daemon)
     elif system == "Darwin":
         try:
-            from hermes_cli.gateway import get_launchd_plist_path
-            plist_path = get_launchd_plist_path()
-            if plist_path.exists():
-                subprocess.run(["launchctl", "unload", str(plist_path)],
-                               capture_output=True, check=False)
-                plist_path.unlink()
-                log_success(f"Removed macOS gateway service ({plist_path})")
-                stopped_something = True
+            from hermes_cli.gateway import get_launchd_plist_path, launchd_uninstall
+
+            user_plist = get_launchd_plist_path(system=False)
+            daemon_plist = get_launchd_plist_path(system=True)
+
+            if user_plist.exists():
+                try:
+                    launchd_uninstall(system=False)
+                    log_success(f"Removed macOS gateway service ({user_plist})")
+                    stopped_something = True
+                except Exception as e:
+                    log_warn(f"Could not remove macOS user LaunchAgent: {e}")
+
+            if daemon_plist.exists():
+                if os.geteuid() != 0:  # windows-footgun: ok — macOS launchd path, guarded by `system == "Darwin"` above
+                    log_warn(
+                        f"System gateway LaunchDaemon exists at {daemon_plist} "
+                        "but needs sudo to remove"
+                    )
+                else:
+                    try:
+                        launchd_uninstall(system=True)
+                        log_success(f"Removed macOS gateway LaunchDaemon ({daemon_plist})")
+                        stopped_something = True
+                    except Exception as e:
+                        log_warn(f"Could not remove macOS system LaunchDaemon: {e}")
         except Exception as e:
-            log_warn(f"Could not remove launchd gateway service: {e}")
+            log_warn(f"Could not check launchd gateway services: {e}")
 
     # 4. Windows: uninstall Scheduled Task + Startup-folder entry.  The
     #    gateway_windows module already knows how to locate and remove both
