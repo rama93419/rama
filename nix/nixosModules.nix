@@ -51,18 +51,35 @@
     envFileContent = lib.concatStringsSep "\n" (
       lib.mapAttrsToList (k: v: "${k}=${v}") cfg.environment
     );
-    # Build documents derivation (from 0xrsydn)
+    # Build documents derivation (from 0xrsydn).
+    # Handles nested attr keys (e.g. "memories/USER.md") by creating the
+    # corresponding subdirectory inside $out before writing the file.
     documentDerivation = pkgs.runCommand "hermes-documents" { } (
       ''
         mkdir -p $out
       '' + lib.concatStringsSep "\n" (
         lib.mapAttrsToList (name: value:
-          if builtins.isPath value || lib.isStorePath value
-          then "cp ${value} $out/${name}"
-          else "cat > $out/${name} <<'HERMES_DOC_EOF'\n${value}\nHERMES_DOC_EOF"
+          let
+            dir = builtins.dirOf name;
+            mkdirCmd = lib.optionalString (dir != "." && dir != "") "mkdir -p $out/${dir}";
+            copyCmd = if builtins.isPath value || lib.isStorePath value
+              then "cp ${value} $out/${name}"
+              else "cat > $out/${name} <<'HERMES_DOC_EOF'\n${value}\nHERMES_DOC_EOF";
+          in lib.concatStringsSep "\n" (lib.filter (s: s != "") [ mkdirCmd copyCmd ])
         ) cfg.documents
       )
     );
+
+    # Resolve a documents key to its install destination. Personality / memory
+    # files are routed to $HERMES_HOME so hermes-agent (which reads them from
+    # get_hermes_home() and get_hermes_home()/memories/) actually picks them
+    # up. Everything else lands in workingDirectory as project context (e.g.
+    # AGENTS.md, .cursorrules).
+    documentTarget = name:
+      if name == "SOUL.md" then "${cfg.stateDir}/.hermes/SOUL.md"
+      else if name == "USER.md" || name == "MEMORY.md"
+        then "${cfg.stateDir}/.hermes/memories/${name}"
+      else "${cfg.workingDirectory}/${name}";
 
     containerName = "hermes-agent";
     containerDataDir = "/data";     # stateDir mount point inside container
@@ -306,13 +323,21 @@
         type = types.attrsOf (types.either types.str types.path);
         default = { };
         description = ''
-          Workspace files (SOUL.md, USER.md, etc.). Keys are filenames,
-          values are inline strings or paths. Installed into workingDirectory.
+          Hermes documents to install. Keys are filenames, values are inline
+          strings or paths. Files are routed based on filename:
+
+          - `SOUL.md` → `$HERMES_HOME/SOUL.md` (personality, read by load_soul_md)
+          - `USER.md`, `MEMORY.md` → `$HERMES_HOME/memories/` (read by MemoryStore)
+          - Anything else → workingDirectory (project context, e.g. AGENTS.md, .cursorrules)
+
+          Nested keys like `"subdir/file"` are supported and installed relative
+          to the resolved target directory.
         '';
         example = literalExpression ''
           {
             "SOUL.md" = "You are a helpful AI assistant.";
             "USER.md" = ./documents/USER.md;
+            "AGENTS.md" = ./documents/AGENTS.md;
           }
         '';
       };
@@ -816,9 +841,13 @@
             '') cfg.environmentFiles)}
           ''}
 
-          # Link documents into workspace
+          # Install documents to their target paths. SOUL.md / USER.md /
+          # MEMORY.md are routed to HERMES_HOME (where hermes-agent reads them);
+          # all other entries land in workingDirectory. `install -D` creates any
+          # missing parent directories — required for both nested keys and the
+          # memories/ subdir.
           ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: _value: ''
-            install -o ${cfg.user} -g ${cfg.group} -m 0640 ${documentDerivation}/${name} ${cfg.workingDirectory}/${name}
+            install -D -o ${cfg.user} -g ${cfg.group} -m 0640 ${documentDerivation}/${name} ${documentTarget name}
           '') cfg.documents)}
 
         # ── Declarative plugins ─────────────────────────────────────────
