@@ -1815,6 +1815,19 @@ def _get_provider_chain() -> List[tuple]:
     Built at call time (not module level) so that test patches
     on the ``_try_*`` functions are picked up correctly.
 
+    Order rationale — direct providers before aggregators:
+
+    1. ``local/custom`` — fastest; zero network cost; zero credit cost.
+       Prefer any user-configured local or custom endpoint first.
+    2. ``api-key`` — direct, first-party provider credentials the user
+       explicitly configured (e.g. DeepSeek, MiniMax, Nvidia, ZAI).
+       Using these directly avoids aggregator markup and exhaustion.
+    3. ``nous`` — Nous Portal free tier; good quality but rate-limited.
+    4. ``openrouter`` — last resort.  OpenRouter is a metered aggregator;
+       if the account is depleted (402) it should not block local/direct
+       providers.  Placing it last minimises wasted 402 RTTs on long
+       sessions when the OpenRouter balance has been exhausted.
+
     NOTE: ``openai-codex`` is deliberately NOT in this chain.  The
     ChatGPT-account Codex endpoint only accepts a shifting, undocumented
     allow-list of model IDs, so falling back to it with a guessed model
@@ -1823,10 +1836,10 @@ def _get_provider_chain() -> List[tuple]:
     a caller explicitly requests it with a model.
     """
     return [
-        ("openrouter", _try_openrouter),
-        ("nous", _try_nous),
         ("local/custom", _try_custom_endpoint),
         ("api-key", _resolve_api_key_provider),
+        ("nous", _try_nous),
+        ("openrouter", _try_openrouter),
     ]
 
 

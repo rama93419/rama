@@ -917,7 +917,10 @@ class TestGetProviderChain:
         chain = _get_provider_chain()
         assert len(chain) == 4
         labels = [label for label, _ in chain]
-        assert labels == ["openrouter", "nous", "local/custom", "api-key"]
+        # Direct providers (local/custom, api-key) come before aggregators
+        # (nous, openrouter) so that a depleted OpenRouter account does not
+        # block auxiliary tasks when direct providers are available.
+        assert labels == ["local/custom", "api-key", "nous", "openrouter"]
         # Codex is deliberately NOT in this chain — see _get_provider_chain
         # docstring. ChatGPT-account Codex has a shifting model allow-list;
         # guessing a model to fall back on breaks more often than it helps.
@@ -928,7 +931,7 @@ class TestGetProviderChain:
         sentinel = lambda: ("patched", "model")
         with patch("agent.auxiliary_client._try_openrouter", sentinel):
             chain = _get_provider_chain()
-        assert chain[0] == ("openrouter", sentinel)
+        assert chain[3] == ("openrouter", sentinel)
 
 
 class TestTryPaymentFallback:
