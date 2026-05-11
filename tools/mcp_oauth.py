@@ -92,6 +92,18 @@ class OAuthNonInteractiveError(RuntimeError):
 # tests can verify the callback server and the redirect_uri share a port.
 _oauth_port: int | None = None
 
+# Shared callback result for the current OAuth flow. ``_wait_for_callback``
+# may be invoked more than once per flow (e.g. SDK retries, or a second
+# concurrent waiter sharing the already-bound port). Storing the handler's
+# result dict here lets later waiters poll the same buffer instead of
+# binding a fresh server (which would race the running listener) or
+# spawning an isolated handler (which would never see the code).
+#
+# MUST be reset to None on completion, failure, or timeout so a subsequent
+# login attempt cannot inherit stale auth_code/state/error from a prior
+# flow. ``build_oauth_auth`` also resets it defensively at flow start.
+_oauth_result: dict[str, Any] | None = None
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -434,45 +446,77 @@ async def _wait_for_callback() -> tuple[str, str | None]:
             "before _wait_for_oauth_callback"
         )
 
-    # The callback server is already running (started in build_oauth_auth).
-    # We just need to poll for the result.
-    handler_cls, result = _make_callback_handler()
+    # Reuse the shared result buffer if a previous waiter (or a sibling
+    # waiter on the same flow) has already bound the listener; otherwise
+    # spin up our own handler+server. Either way, the ``finally`` block
+    # below clears the shared slot so the *next* OAuth flow starts clean.
+    global _oauth_result
+    if _oauth_result is None:
+        handler_cls, result = _make_callback_handler()
+        _oauth_result = result
+        owns_shared_slot = True
+    else:
+        handler_cls = None
+        result = _oauth_result
+        owns_shared_slot = False
 
-    # Start a temporary server on the known port
+    server: HTTPServer | None = None
+    if handler_cls is not None:
+        try:
+            server = HTTPServer(("127.0.0.1", _oauth_port), handler_cls)
+            threading.Thread(target=server.handle_request, daemon=True).start()
+        except OSError as exc:
+            # We are the owner branch: we just installed the shared slot
+            # ourselves, so a bind failure here means nothing else is going
+            # to populate ``result``. Roll back the slot and surface the
+            # failure immediately — silently polling would only stall until
+            # the 5-minute timeout. Non-owner waiters (which observed an
+            # existing shared result set up by a sibling) take the
+            # ``handler_cls is None`` branch above and never reach this
+            # bind attempt — so reuse/poll only applies when there is
+            # genuinely an existing listener.
+            #
+            # Wrap the raw OSError in OAuthNonInteractiveError so the
+            # public surface stays the user-friendly callback-port message
+            # rather than a low-level "[Errno 48] Address already in use"
+            # leak. ``from exc`` preserves the underlying cause for
+            # debugging.
+            if owns_shared_slot and _oauth_result is result:
+                _oauth_result = None
+            raise OAuthNonInteractiveError(
+                f"OAuth callback server failed to bind on 127.0.0.1:{_oauth_port}. "
+                "The configured callback port may already be in use; set "
+                "'oauth.redirect_port: 0' in config.yaml to auto-pick a free port."
+            ) from exc
+
     try:
-        server = HTTPServer(("127.0.0.1", _oauth_port), handler_cls)
-    except OSError:
-        # Port already in use — the server from build_oauth_auth is running.
-        # Fall back to polling the server started by build_oauth_auth.
-        raise OAuthNonInteractiveError(
-            "OAuth callback timed out — could not bind callback port. "
-            "Complete the authorization in a browser first, then retry."
-        )
-
-    server_thread = threading.Thread(target=server.handle_request, daemon=True)
-    server_thread.start()
-
-    timeout = 300.0
-    poll_interval = 0.5
-    elapsed = 0.0
-    try:
+        timeout = 300.0
+        poll_interval = 0.5
+        elapsed = 0.0
         while elapsed < timeout:
             if result["auth_code"] is not None or result["error"] is not None:
                 break
             await asyncio.sleep(poll_interval)
             elapsed += poll_interval
+
+        if result["error"]:
+            raise RuntimeError(f"OAuth authorization failed: {result['error']}")
+        if result["auth_code"] is None:
+            raise OAuthNonInteractiveError(
+                "OAuth callback timed out — no authorization code received. "
+                "Ensure you completed the browser authorization flow."
+            )
+
+        return result["auth_code"], result["state"]
     finally:
-        server.server_close()
-
-    if result["error"]:
-        raise RuntimeError(f"OAuth authorization failed: {result['error']}")
-    if result["auth_code"] is None:
-        raise OAuthNonInteractiveError(
-            "OAuth callback timed out — no authorization code received. "
-            "Ensure you completed the browser authorization flow."
-        )
-
-    return result["auth_code"], result["state"]
+        if server is not None:
+            server.server_close()
+        # Clear the shared slot on any exit (success, error, timeout) so a
+        # subsequent login attempt cannot inherit stale auth_code/state/error.
+        # Only the waiter that installed the slot clears it, to avoid a
+        # concurrent sibling waiter wiping out a result it still needs.
+        if owns_shared_slot and _oauth_result is result:
+            _oauth_result = None
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +538,18 @@ def remove_oauth_tokens(server_name: str) -> None:
 # ``tools.mcp_oauth_manager.MCPOAuthManager._build_provider`` so the two
 # construction paths share one implementation.
 # ---------------------------------------------------------------------------
+
+
+def _reset_shared_callback_result() -> None:
+    """Drop any stale ``_oauth_result`` before a new provider is constructed.
+
+    Called by both ``build_oauth_auth`` and the manager's ``_build_provider``
+    so a previous flow that exited via an unexpected path (test harness,
+    crashed waiter, etc.) cannot leave stale auth_code/state/error in the
+    shared slot for the next ``_wait_for_callback`` to latch onto.
+    """
+    global _oauth_result
+    _oauth_result = None
 
 
 def _configure_callback_port(cfg: dict) -> int:
@@ -608,6 +664,11 @@ def build_oauth_auth(
 
     cfg = dict(oauth_config or {})  # copy — we mutate _resolved_port
     storage = HermesTokenStorage(server_name)
+
+    # Defensive reset: if a previous flow exited via an unexpected path
+    # (e.g. test harness) and left stale callback state behind, drop it
+    # before the new flow's _wait_for_callback can latch onto it.
+    _reset_shared_callback_result()
 
     if not _is_interactive() and not storage.has_cached_tokens():
         logger.warning(

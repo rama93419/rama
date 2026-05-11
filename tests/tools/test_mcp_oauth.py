@@ -405,6 +405,7 @@ class TestWaitForCallbackNoBlocking:
         import asyncio
 
         mod._oauth_port = _find_free_port()
+        mod._oauth_result = None
 
         async def instant_sleep(_seconds):
             pass
@@ -413,6 +414,181 @@ class TestWaitForCallbackNoBlocking:
             with patch("builtins.input", side_effect=AssertionError("input() must not be called")):
                 with pytest.raises(OAuthNonInteractiveError, match="callback timed out"):
                     asyncio.run(_wait_for_callback())
+
+
+class TestSharedCallbackResultCleanup:
+    """``_oauth_result`` must not leak across login attempts.
+
+    If a prior flow exited (success, error, or timeout) and left a stale
+    auth_code/state/error in the shared slot, a subsequent
+    ``_wait_for_callback`` would wrongly accept it without ever seeing a
+    real browser callback.
+    """
+
+    def _instant_sleep_patch(self):
+        async def instant_sleep(_seconds):
+            pass
+        import tools.mcp_oauth as mod
+        return patch.object(mod.asyncio, "sleep", instant_sleep)
+
+    def test_timeout_clears_shared_result(self):
+        import tools.mcp_oauth as mod
+        import asyncio
+
+        mod._oauth_port = _find_free_port()
+        mod._oauth_result = None
+
+        with self._instant_sleep_patch():
+            with pytest.raises(OAuthNonInteractiveError):
+                asyncio.run(_wait_for_callback())
+
+        assert mod._oauth_result is None, (
+            "timed-out callback must clear _oauth_result so the next login "
+            "attempt cannot reuse stale state"
+        )
+
+    def test_error_clears_shared_result(self):
+        """When the owner-waiter's callback returns ?error=…, the shared
+        slot must be cleared so the next attempt starts fresh."""
+        import tools.mcp_oauth as mod
+        import asyncio
+
+        mod._oauth_port = _find_free_port()
+        mod._oauth_result = None
+
+        async def push_error_then_sleep(_seconds):
+            if mod._oauth_result is not None and mod._oauth_result["error"] is None:
+                mod._oauth_result["error"] = "server_error"
+
+        with patch.object(mod.asyncio, "sleep", push_error_then_sleep):
+            with pytest.raises(RuntimeError, match="server_error"):
+                asyncio.run(_wait_for_callback())
+
+        assert mod._oauth_result is None, (
+            "errored callback must clear _oauth_result so the next login "
+            "attempt does not raise the prior flow's error"
+        )
+
+    def test_success_clears_shared_result(self):
+        import tools.mcp_oauth as mod
+        import asyncio
+
+        mod._oauth_port = _find_free_port()
+        mod._oauth_result = None
+
+        async def push_code_then_sleep(_seconds):
+            if mod._oauth_result is not None and mod._oauth_result["auth_code"] is None:
+                mod._oauth_result["auth_code"] = "fresh-code"
+                mod._oauth_result["state"] = "fresh-state"
+
+        with patch.object(mod.asyncio, "sleep", push_code_then_sleep):
+            code, state = asyncio.run(_wait_for_callback())
+
+        assert code == "fresh-code"
+        assert state == "fresh-state"
+        assert mod._oauth_result is None, (
+            "successful callback must clear _oauth_result so the next login "
+            "attempt does not reuse the previous code"
+        )
+
+    def test_owner_bind_failure_raises_noninteractive_error(self):
+        """Owner-branch bind failure must surface immediately.
+
+        The owner waiter is the only candidate to populate the shared
+        result dict, so a bind failure that is silently downgraded to
+        "fall through to polling" leaves the waiter blocked until the
+        5-minute timeout. Surface the failure as
+        ``OAuthNonInteractiveError`` (the existing user-friendly
+        callback-port message) and chain the underlying ``OSError`` via
+        ``__cause__`` so debugging info is preserved without leaking the
+        raw errno through the public API.
+        """
+        import tools.mcp_oauth as mod
+        import asyncio
+
+        mod._oauth_port = _find_free_port()
+        mod._oauth_result = None
+
+        underlying = OSError("address already in use")
+        with patch.object(mod, "HTTPServer", side_effect=underlying):
+            with pytest.raises(OAuthNonInteractiveError) as excinfo:
+                asyncio.run(_wait_for_callback())
+
+        assert isinstance(excinfo.value.__cause__, OSError)
+        assert excinfo.value.__cause__ is underlying
+
+        # Owner must roll back the shared slot it installed so the next
+        # waiter doesn't poll a never-filled buffer.
+        assert mod._oauth_result is None
+
+    def test_build_oauth_auth_clears_stale_result(self, tmp_path, monkeypatch):
+        """``build_oauth_auth`` must drop any stale shared result before the
+        new flow begins, even if the previous flow leaked state."""
+        try:
+            from mcp.client.auth import OAuthClientProvider  # noqa: F401
+        except ImportError:
+            pytest.skip("MCP SDK auth not available")
+
+        import tools.mcp_oauth as mod
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        # Simulate stale state from a crashed previous flow.
+        mod._oauth_result = {
+            "auth_code": "stale-code",
+            "state": "stale-state",
+            "error": None,
+        }
+
+        build_oauth_auth("fresh-flow", "https://example.com/mcp")
+
+        assert mod._oauth_result is None
+
+    def test_concurrent_waiter_reuses_shared_result(self):
+        """A second waiter on the same flow shares the first's result dict.
+
+        It must not try to bind a fresh server (port is already taken) and
+        must observe the auth_code the first waiter's handler captured.
+        """
+        import tools.mcp_oauth as mod
+        import asyncio
+
+        mod._oauth_port = _find_free_port()
+        mod._oauth_result = None
+
+        # First waiter installs the shared slot. Push a code so it returns
+        # quickly; we capture the dict identity before cleanup runs.
+        captured = {}
+
+        async def push_and_capture(_seconds):
+            if mod._oauth_result is not None and mod._oauth_result["auth_code"] is None:
+                captured["slot"] = mod._oauth_result
+                mod._oauth_result["auth_code"] = "shared-code"
+
+        with patch.object(mod.asyncio, "sleep", push_and_capture):
+            code1, _ = asyncio.run(_wait_for_callback())
+
+        assert code1 == "shared-code"
+        assert mod._oauth_result is None  # cleared by owner on exit
+
+        # Now seed a fresh shared slot as if a sibling waiter had set it
+        # up first. The new waiter should NOT own it and should NOT clear
+        # it on its own exit (only the installer cleans up). It should,
+        # however, observe the code already in the dict.
+        sibling_slot = {"auth_code": "sibling-code", "state": "sibling-state", "error": None}
+        mod._oauth_result = sibling_slot
+
+        async def noop(_seconds):
+            pass
+
+        with patch.object(mod.asyncio, "sleep", noop):
+            code2, state2 = asyncio.run(_wait_for_callback())
+
+        assert code2 == "sibling-code"
+        assert state2 == "sibling-state"
+        # Non-owner does not clear the slot — sibling waiter still owns it.
+        assert mod._oauth_result is sibling_slot
+        # Cleanup for the next test.
+        mod._oauth_result = None
 
 
 class TestBuildOAuthAuthNonInteractive:
@@ -525,6 +701,40 @@ def test_configure_callback_port_uses_explicit_port():
     port = _configure_callback_port(cfg)
     assert port == 54321
     assert cfg["_resolved_port"] == 54321
+
+
+def test_manager_build_provider_clears_stale_result(tmp_path, monkeypatch):
+    """The manager's provider-construction path must also reset the shared
+    ``_oauth_result`` slot.
+
+    ``build_oauth_auth`` already drops stale callback state before the new
+    flow begins; ``MCPOAuthManager._build_provider`` bypasses
+    ``build_oauth_auth`` entirely and constructs the provider directly,
+    so without an explicit reset a crashed prior flow's auth_code/state/
+    error could leak into the next ``_wait_for_callback``.
+    """
+    pytest.importorskip("mcp")
+
+    import tools.mcp_oauth as mod
+    from tools.mcp_oauth_manager import MCPOAuthManager
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    mod._oauth_result = {
+        "auth_code": "stale-code",
+        "state": "stale-state",
+        "error": None,
+    }
+
+    manager = MCPOAuthManager()
+    provider = manager.get_or_build_provider(
+        "manager-fresh-flow",
+        "https://example.com/mcp",
+        None,
+    )
+
+    assert provider is not None
+    assert mod._oauth_result is None
 
 
 def test_build_oauth_auth_preserves_server_url_path():

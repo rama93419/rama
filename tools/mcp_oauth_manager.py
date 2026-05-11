@@ -414,6 +414,7 @@ class MCPOAuthManager:
             _is_interactive,
             _maybe_preregister_client,
             _redirect_handler,
+            _reset_shared_callback_result,
             _wait_for_callback,
         )
 
@@ -422,6 +423,13 @@ class MCPOAuthManager:
 
         cfg = dict(entry.oauth_config or {})
         storage = HermesTokenStorage(server_name)
+
+        # Mirror ``build_oauth_auth``: drop any stale shared callback result
+        # before the new flow begins. The manager path bypasses
+        # ``build_oauth_auth`` entirely, so without this a crashed prior
+        # flow's auth_code/state/error could leak into the next
+        # ``_wait_for_callback``.
+        _reset_shared_callback_result()
 
         if not _is_interactive() and not storage.has_cached_tokens():
             logger.warning(
