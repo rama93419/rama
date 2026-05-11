@@ -15,6 +15,7 @@ Available tools:
 Backend compatibility:
 - Exa: https://exa.ai (search, extract)
 - Firecrawl: https://docs.firecrawl.dev/introduction (search, extract, crawl; direct or derived firecrawl-gateway.<domain> for Nous Subscribers)
+- Ollama: https://ollama.com (search, fetch)
 - Parallel: https://docs.parallel.ai (search, extract)
 - Tavily: https://tavily.com (search, extract, crawl)
 
@@ -118,6 +119,55 @@ def _load_web_config() -> dict:
     except (ImportError, Exception):
         return {}
 
+# ─── Backend Capability Matrix (DRY) ───────────────────────────────────────────
+
+# Declares which backends support which capabilities (search, extract, crawl).
+# Each tool guards itself with _backend_supports() / _reject_unsupported_capability()
+# instead of hardcoding error messages per backend.
+
+_BACKEND_CAPABILITIES: Dict[str, set[str]] = {
+    "firecrawl":   {"search", "extract", "crawl"},
+    "parallel":    {"search", "extract"},
+    "tavily":      {"search", "extract", "crawl"},
+    "exa":         {"search", "extract"},
+    "ollama":      {"search", "extract"},
+    "searxng":     {"search"},
+    "brave-free":  {"search"},
+    "ddgs":        {"search"},
+}
+
+_BACKEND_LABELS: Dict[str, str] = {
+    "firecrawl":   "Firecrawl",
+    "parallel":    "Parallel",
+    "tavily":      "Tavily",
+    "exa":         "Exa",
+    "ollama":      "Ollama Cloud",
+    "searxng":     "SearXNG",
+    "brave-free":  "Brave Search (free tier)",
+    "ddgs":        "DuckDuckGo (ddgs)",
+}
+
+
+def _backend_supports(backend: str, capability: str) -> bool:
+    """Return True when *backend* advertises *capability*."""
+    return capability in _BACKEND_CAPABILITIES.get(backend, set())
+
+
+def _reject_unsupported_capability(backend: str, capability: str) -> str:
+    """Return a JSON error string for an unsupported backend/capability combo.
+
+    Instead of scattering ``if backend in ('searxng', 'brave-free', ...)`` labels
+    in every tool, call this one-liner guard at the top of each dispatch.
+    """
+    label = _BACKEND_LABELS.get(backend, backend)
+    supported = sorted(_BACKEND_CAPABILITIES.get(backend, set()))
+    msg = (
+        f"{label} does not support the '{capability}' capability. "
+        f"It supports: {', '.join(supported) or '(none)'}."
+    )
+    return json.dumps({"success": False, "error": msg}, ensure_ascii=False)
+
+
 def _get_backend() -> str:
     """Determine which web backend to use (shared fallback).
 
@@ -126,7 +176,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs"):
+    if configured in ("parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs", "ollama"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
@@ -142,6 +192,7 @@ def _get_backend() -> str:
         ("searxng", _has_env("SEARXNG_URL")),
         ("brave-free", _has_env("BRAVE_SEARCH_API_KEY")),
         ("ddgs", _ddgs_package_importable()),
+        ("ollama", _has_env("OLLAMA_API_KEY")),
     )
     for backend, available in backend_candidates:
         if available:
@@ -204,6 +255,8 @@ def _is_backend_available(backend: str) -> bool:
         return _has_env("BRAVE_SEARCH_API_KEY")
     if backend == "ddgs":
         return _ddgs_package_importable()
+    if backend == "ollama":
+        return _has_env("OLLAMA_API_KEY")
     return False
 
 
@@ -305,6 +358,9 @@ def _web_requires_env() -> list[str]:
         "TOOL_GATEWAY_DOMAIN",
         "TOOL_GATEWAY_SCHEME",
         "TOOL_GATEWAY_USER_TOKEN",
+        "OLLAMA_API_KEY",
+        "SEARXNG_URL",
+        "BRAVE_SEARCH_API_KEY",
     ]
 
 
@@ -980,6 +1036,125 @@ def clean_base64_images(text: str) -> str:
     return cleaned_text
 
 
+# ─── Ollama Web Client ───────────────────────────────────────────────────────
+
+_OLLAMA_WEB_BASE_URL = "https://ollama.com/api"
+
+
+def _ollama_request(endpoint: str, payload: dict) -> dict:
+    """Send a POST request to the Ollama Web API.
+
+    Auth is provided via Bearer token header.
+    Raises ``ValueError`` if ``OLLAMA_API_KEY`` is not set.
+    """
+    api_key = os.getenv("OLLAMA_API_KEY", "")
+    if not api_key:
+        raise ValueError(
+            "OLLAMA_API_KEY environment variable not set. "
+            "Get your API key at https://ollama.com (sign in and create API key)"
+        )
+
+    url = f"{_OLLAMA_WEB_BASE_URL}/{endpoint.lstrip('/')}"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    logger.info("Ollama %s request to %s", endpoint, url)
+    response = httpx.post(url, json=payload, headers=headers, timeout=60)
+    response.raise_for_status()
+    return response.json()
+
+
+def _ollama_search(query: str, limit: int = 5) -> dict:
+    """Search the web using Ollama's web_search endpoint."""
+    raw = _ollama_request("web_search", {
+        "query": query,
+        "max_results": min(limit, 20),
+    })
+    return _normalize_ollama_search_results(raw)
+
+
+def _normalize_ollama_search_results(response: dict) -> dict:
+    """Normalize Ollama web_search response to the standard format."""
+    web_results = []
+
+    if isinstance(response, dict):
+        results = response.get("results", [])
+        if not results and "content" in response:
+            content = response.get("content", "")
+            if content.startswith("{") or content.startswith("["):
+                try:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, list):
+                        results = parsed
+                    elif isinstance(parsed, dict):
+                        results = parsed.get("results", parsed.get("web", []))
+                except json.JSONDecodeError:
+                    pass
+            else:
+                links = re.findall(r'\[([^\]]+)\]\(([^)]+)\)', content)
+                for i, (title, url) in enumerate(links[:10]):
+                    web_results.append({
+                        "title": title,
+                        "url": url,
+                        "description": "",
+                        "position": i + 1,
+                    })
+
+        for i, result in enumerate(results[:10]):
+            if isinstance(result, dict):
+                web_results.append({
+                    "title": result.get("title", result.get("name", "")),
+                    "url": result.get("url", result.get("link", "")),
+                    "description": result.get("description", result.get("snippet", result.get("content", ""))),
+                    "position": i + 1,
+                })
+            elif isinstance(result, str):
+                web_results.append({
+                    "title": "",
+                    "url": result,
+                    "description": "",
+                    "position": i + 1,
+                })
+
+    return {"success": True, "data": {"web": web_results}}
+
+
+def _ollama_fetch(url: str) -> dict:
+    """Fetch content from a URL using Ollama's web_fetch endpoint."""
+    raw = _ollama_request("web_fetch", {"url": url})
+    return _normalize_ollama_fetch_result(raw, url)
+
+
+def _normalize_ollama_fetch_result(response: dict, fallback_url: str = "") -> dict:
+    """Normalize Ollama web_fetch response to the standard document format."""
+    content = ""
+    title = ""
+
+    if isinstance(response, dict):
+        content = response.get("content", "")
+        title = response.get("title", "")
+        if not content:
+            content = response.get("raw_content", response.get("text", ""))
+        metadata = response.get("metadata", {"sourceURL": fallback_url})
+        if not isinstance(metadata, dict):
+            metadata = {"sourceURL": fallback_url}
+        if "sourceURL" not in metadata:
+            metadata["sourceURL"] = fallback_url
+    else:
+        content = str(response) if response else ""
+        metadata = {"sourceURL": fallback_url}
+
+    return {
+        "url": fallback_url,
+        "title": title,
+        "content": content,
+        "raw_content": content,
+        "metadata": metadata,
+    }
+
+
 # ─── Exa Client ──────────────────────────────────────────────────────────────
 
 _exa_client = None
@@ -1247,6 +1422,16 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             _debug.save()
             return result_json
 
+        if backend == "ollama":
+            logger.info("Ollama web search: '%s' (limit: %d)", query, limit)
+            response_data = _ollama_search(query, limit)
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
         if backend == "tavily":
             logger.info("Tavily search: '%s' (limit: %d)", query, limit)
             raw = _tavily_request("search", {
@@ -1386,10 +1571,30 @@ async def web_extract_tool(
         else:
             backend = _get_extract_backend()
 
+            # ── Capability guard — reject backends that can't extract ──
+            if not _backend_supports(backend, "extract"):
+                return _reject_unsupported_capability(backend, "extract")
+
             if backend == "parallel":
                 results = await _parallel_extract(safe_urls)
             elif backend == "exa":
                 results = _exa_extract(safe_urls)
+            elif backend == "ollama":
+                # Ollama web_fetch handles one URL at a time
+                logger.info("Ollama web_fetch: %d URL(s)", len(safe_urls))
+                results: List[Dict[str, Any]] = []
+                for url in safe_urls:
+                    try:
+                        result = _ollama_fetch(url)
+                        results.append(result)
+                    except Exception as e:
+                        logger.debug("Ollama fetch failed for %s: %s", url, e)
+                        results.append({
+                            "url": url,
+                            "title": "",
+                            "content": "",
+                            "error": str(e),
+                        })
             elif backend == "tavily":
                 logger.info("Tavily extract: %d URL(s)", len(safe_urls))
                 raw = _tavily_request("extract", {
@@ -1397,14 +1602,6 @@ async def web_extract_tool(
                     "include_images": False,
                 })
                 results = _normalize_tavily_documents(raw, fallback_url=safe_urls[0] if safe_urls else "")
-            elif backend in ("searxng", "brave-free", "ddgs"):
-                # These backends are search-only — they cannot extract URL content
-                _label = {"searxng": "SearXNG", "brave-free": "Brave Search (free tier)", "ddgs": "DuckDuckGo (ddgs)"}[backend]
-                return json.dumps({
-                    "success": False,
-                    "error": f"{_label} is a search-only backend and cannot extract URL content. "
-                             "Set web.extract_backend to firecrawl, tavily, exa, or parallel.",
-                }, ensure_ascii=False)
             else:
                 # ── Firecrawl extraction ──
                 # Determine requested formats for Firecrawl v2
@@ -2084,11 +2281,11 @@ def check_firecrawl_api_key() -> bool:
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available."""
     configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs"):
+    if configured in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs", "ollama"):
         return _is_backend_available(configured)
     return any(
         _is_backend_available(backend)
-        for backend in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs")
+        for backend in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs", "ollama")
     )
 
 
@@ -2118,12 +2315,15 @@ if __name__ == "__main__":
     if web_available:
         backend = _get_backend()
         print(f"✅ Web backend: {backend}")
+        label = _BACKEND_LABELS.get(backend, backend)
         if backend == "exa":
             print("   Using Exa API (https://exa.ai)")
         elif backend == "parallel":
             print("   Using Parallel API (https://parallel.ai)")
         elif backend == "tavily":
             print("   Using Tavily API (https://tavily.com)")
+        elif backend == "ollama":
+            print("   Using Ollama Cloud API (https://ollama.com)")
         elif backend == "searxng":
             print(f"   Using SearXNG (search only): {os.getenv('SEARXNG_URL', '').strip()}")
         elif backend == "brave-free":
@@ -2142,7 +2342,8 @@ if __name__ == "__main__":
     else:
         print("❌ No web search backend configured")
         print(
-            "Set EXA_API_KEY, PARALLEL_API_KEY, TAVILY_API_KEY, FIRECRAWL_API_KEY, FIRECRAWL_API_URL"
+            "Set one of: OLLAMA_API_KEY, EXA_API_KEY, PARALLEL_API_KEY, TAVILY_API_KEY, "
+            "FIRECRAWL_API_KEY, FIRECRAWL_API_URL, SEARXNG_URL, BRAVE_SEARCH_API_KEY"
             f"{_firecrawl_backend_help_suffix()}"
         )
 
