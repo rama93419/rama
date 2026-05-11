@@ -119,7 +119,17 @@ def _ensure_discord_mock() -> None:
             self.title = title
             self.description = description
             self.color = color
+            self.fields = []
+
+        def add_field(self, *, name=None, value=None, inline=True):
+            self.fields.append({"name": name, "value": value, "inline": inline})
+            return self
     discord_mod.Embed = _FakeEmbed
+
+    # AllowedMentions / Object: simple containers so tests can assert on
+    # the kwargs the adapter passes to ``channel.send``.
+    discord_mod.AllowedMentions = lambda **kwargs: SimpleNamespace(**kwargs)
+    discord_mod.Object = lambda id: SimpleNamespace(id=id)
 
     # ui.View / ui.Select / ui.Button: real classes (not MagicMock) so
     # tests that subclass ModelPickerView / iterate .children / clear
