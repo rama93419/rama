@@ -4832,6 +4832,13 @@ class GatewayRunner:
                 return None
             return FeishuAdapter(config)
 
+        elif platform == Platform.WPS_XIEZUO:
+            from gateway.platforms.wps_xiezuo import WpsXiezuoAdapter, check_wps_xiezuo_requirements
+            if not check_wps_xiezuo_requirements():
+                logger.warning("WPS Xiezuo: dependencies not installed or WPS_XIEZUO_APP_ID/SECRET not set")
+                return None
+            return WpsXiezuoAdapter(config)
+
         elif platform == Platform.WECOM_CALLBACK:
             from gateway.platforms.wecom_callback import (
                 WecomCallbackAdapter,
