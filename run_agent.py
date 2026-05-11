@@ -10731,21 +10731,22 @@ class AIAgent:
                 except Exception as cb_err:
                     logging.debug(f"Tool complete callback error: {cb_err}")
 
-            function_result = maybe_persist_tool_result(
-                content=function_result,
-                tool_name=name,
-                tool_use_id=tc.id,
-                env=get_active_env(effective_task_id),
-            ) if not _is_multimodal_tool_result(function_result) else function_result
+            if not blocked:
+                function_result = maybe_persist_tool_result(
+                    content=function_result,
+                    tool_name=name,
+                    tool_use_id=tc.id,
+                    env=get_active_env(effective_task_id),
+                ) if not _is_multimodal_tool_result(function_result) else function_result
 
-            subdir_hints = self._subdirectory_hints.check_tool_call(name, args)
-            if subdir_hints:
-                if _is_multimodal_tool_result(function_result):
-                    # Append the hint to the text summary part so the model
-                    # still sees it; don't touch the image blocks.
-                    _append_subdir_hint_to_multimodal(function_result, subdir_hints)
-                else:
-                    function_result += subdir_hints
+                subdir_hints = self._subdirectory_hints.check_tool_call(name, args)
+                if subdir_hints:
+                    if _is_multimodal_tool_result(function_result):
+                        # Append the hint to the text summary part so the model
+                        # still sees it; don't touch the image blocks.
+                        _append_subdir_hint_to_multimodal(function_result, subdir_hints)
+                    else:
+                        function_result += subdir_hints
 
             # Unwrap _multimodal dicts to an OpenAI-style content list so any
             # vision-capable provider receives [{type:text},{type:image_url}]
@@ -11146,20 +11147,21 @@ class AIAgent:
                 except Exception as cb_err:
                     logging.debug(f"Tool complete callback error: {cb_err}")
 
-            function_result = maybe_persist_tool_result(
-                content=function_result,
-                tool_name=function_name,
-                tool_use_id=tool_call.id,
-                env=get_active_env(effective_task_id),
-            ) if not _is_multimodal_tool_result(function_result) else function_result
+            if not _execution_blocked:
+                function_result = maybe_persist_tool_result(
+                    content=function_result,
+                    tool_name=function_name,
+                    tool_use_id=tool_call.id,
+                    env=get_active_env(effective_task_id),
+                ) if not _is_multimodal_tool_result(function_result) else function_result
 
-            # Discover subdirectory context files from tool arguments
-            subdir_hints = self._subdirectory_hints.check_tool_call(function_name, function_args)
-            if subdir_hints:
-                if _is_multimodal_tool_result(function_result):
-                    _append_subdir_hint_to_multimodal(function_result, subdir_hints)
-                else:
-                    function_result += subdir_hints
+                # Discover subdirectory context files from tool arguments
+                subdir_hints = self._subdirectory_hints.check_tool_call(function_name, function_args)
+                if subdir_hints:
+                    if _is_multimodal_tool_result(function_result):
+                        _append_subdir_hint_to_multimodal(function_result, subdir_hints)
+                    else:
+                        function_result += subdir_hints
 
             # Unwrap _multimodal dicts to an OpenAI-style content list
             # (see parallel path for rationale). String results pass through.
