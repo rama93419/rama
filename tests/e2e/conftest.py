@@ -221,6 +221,11 @@ def make_runner(platform: Platform, session_entry: SessionEntry = None) -> "Gate
     runner._send_voice_reply = AsyncMock()
     runner._capture_gateway_honcho_if_configured = lambda *a, **kw: None
     runner._emit_gateway_run_progress = AsyncMock()
+    # These e2e tests exercise command dispatch/reset behavior, not the
+    # interactive destructive-slash confirmation prompt. Keep the runner
+    # hermetic so the default on-disk config cannot turn /new into a pending
+    # confirmation and mask the reset assertions.
+    runner._read_user_config = lambda: {"approvals": {"destructive_slash_confirm": False}}
 
     runner.pairing_store = MagicMock()
     runner.pairing_store._is_rate_limited = MagicMock(return_value=False)
