@@ -6853,6 +6853,7 @@ class GatewayRunner:
                 _msg_cwd = os.environ.get("TERMINAL_CWD", os.path.expanduser("~"))
                 _msg_runtime = _resolve_runtime_agent_kwargs()
                 _msg_config_ctx = None
+                _msg_custom_provs = None
                 try:
                     _msg_cfg = _load_gateway_config()
                     _msg_model_cfg = _msg_cfg.get("model", {})
@@ -6860,6 +6861,14 @@ class GatewayRunner:
                         _msg_raw_ctx = _msg_model_cfg.get("context_length")
                         if _msg_raw_ctx is not None:
                             _msg_config_ctx = int(_msg_raw_ctx)
+                    # Also resolve custom_providers so get_model_context_length
+                    # can check per-model context_length overrides (step 0b).
+                    try:
+                        from hermes_cli.config import get_compatible_custom_providers as _msg_gcp
+                        _msg_custom_provs = _msg_gcp(_msg_cfg)
+                    except Exception:
+                        _msg_raw_cp = _msg_cfg.get("custom_providers")
+                        _msg_custom_provs = _msg_raw_cp if isinstance(_msg_raw_cp, list) else None
                 except Exception:
                     pass
                 _msg_ctx_len = get_model_context_length(
@@ -6867,6 +6876,7 @@ class GatewayRunner:
                     base_url=self._base_url or _msg_runtime.get("base_url") or "",
                     api_key=_msg_runtime.get("api_key") or "",
                     config_context_length=_msg_config_ctx,
+                    custom_providers=_msg_custom_provs,
                 )
                 _ctx_result = await preprocess_context_references_async(
                     message_text,
@@ -7211,27 +7221,15 @@ class GatewayRunner:
                 # Must run after runtime resolution so _hyg_base_url is set.
                 if _hyg_config_context_length is None and _hyg_base_url:
                     try:
-                        try:
-                            from hermes_cli.config import get_compatible_custom_providers as _gw_gcp
-                            _hyg_custom_providers = _gw_gcp(_hyg_data)
-                        except Exception:
-                            _hyg_custom_providers = _hyg_data.get("custom_providers")
-                            if not isinstance(_hyg_custom_providers, list):
-                                _hyg_custom_providers = []
-                        for _cp in _hyg_custom_providers:
-                            if not isinstance(_cp, dict):
-                                continue
-                            _cp_url = (_cp.get("base_url") or "").rstrip("/")
-                            if _cp_url and _cp_url == _hyg_base_url.rstrip("/"):
-                                _cp_models = _cp.get("models", {})
-                                if isinstance(_cp_models, dict):
-                                    _cp_model_cfg = _cp_models.get(_hyg_model, {})
-                                    if isinstance(_cp_model_cfg, dict):
-                                        _cp_ctx = _cp_model_cfg.get("context_length")
-                                        if _cp_ctx is not None:
-                                            _hyg_config_context_length = int(_cp_ctx)
-                                break
-                    except (TypeError, ValueError):
+                        from hermes_cli.config import get_custom_provider_context_length
+                        _cp_ctx = get_custom_provider_context_length(
+                            model=_hyg_model,
+                            base_url=_hyg_base_url,
+                            config=_hyg_data,
+                        )
+                        if _cp_ctx is not None:
+                            _hyg_config_context_length = _cp_ctx
+                    except Exception:
                         pass
             except Exception:
                 pass
