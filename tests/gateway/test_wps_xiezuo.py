@@ -359,23 +359,26 @@ class TestWpsXiezuoReactions(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestWpsXiezuoWsHandling(unittest.TestCase):
-    """Verify WS ping/pong routing and ACK sending."""
+    """Verify WS goaway handling and ACK sending."""
 
-    def test_ping_responds_pong(self):
+    def test_goaway_connection_replaced(self):
         from gateway.config import Platform, PlatformConfig
         from gateway.platforms.wps_xiezuo import WpsXiezuoAdapter
 
         config = PlatformConfig(enabled=True)
         adapter = WpsXiezuoAdapter(config)
         adapter._ws_client = MagicMock()
-        adapter._ws_is_websockets_lib = True
-        adapter._send_ws = AsyncMock()
+        adapter._ws_client.send_json = AsyncMock()
+        adapter._ws_is_websockets_lib = False
 
         async def _run():
-            await adapter._handle_ws_data({"type": "ping"})
-            adapter._send_ws.assert_called_once()
-            sent = json.loads(adapter._send_ws.call_args[0][0])
-            self.assertEqual(sent["type"], "pong")
+            await adapter._handle_ws_data({
+                "type": "goaway",
+                "reason": "connection_replaced",
+                "message": "Another client connected",
+            })
+            self.assertTrue(adapter._stop_reconnect)
+            self.assertFalse(adapter._connected)
 
         asyncio.get_event_loop().run_until_complete(_run())
 
@@ -386,21 +389,22 @@ class TestWpsXiezuoWsHandling(unittest.TestCase):
         config = PlatformConfig(enabled=True)
         adapter = WpsXiezuoAdapter(config)
         adapter._ws_client = MagicMock()
-        adapter._send_ws = AsyncMock()
+        adapter._ws_client.send_json = AsyncMock()
+        adapter._ws_is_websockets_lib = False
         adapter._handle_inbound_event = AsyncMock()
 
         async def _run():
             await adapter._handle_ws_data({
-                "type": "event",
                 "topic": "kso.app_chat.message",
                 "operation": "create",
                 "nonce": "ack_nonce_1",
                 "data": {},
             })
-            # Check ACK was sent
-            ack_call = [c for c in adapter._send_ws.call_args_list
-                        if "ack" in c[0][0]]
-            self.assertTrue(len(ack_call) > 0)
+            # Check ACK was sent via send_json
+            adapter._ws_client.send_json.assert_called_once()
+            ack_msg = adapter._ws_client.send_json.call_args[0][0]
+            self.assertEqual(ack_msg["type"], "ack")
+            self.assertEqual(ack_msg["nonce"], "ack_nonce_1")
 
         asyncio.get_event_loop().run_until_complete(_run())
 

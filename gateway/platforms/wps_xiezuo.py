@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -106,9 +107,9 @@ def decrypt_event(encrypted_data: str, secret: str, nonce: str) -> str:
 def build_handshake(app_id: str, app_secret: str, nonce: str) -> dict:
     """Build KSO-1 handshake frame (opcode=1).
 
-    NOTE: The actual WPS open-event-sdk authenticates via KSO-1 HTTP headers
-    on the WebSocket upgrade request. The server does NOT expect a handshake
-    frame. This function is kept for reference / future use.
+    The server authenticates us by receiving this frame immediately
+    after the WebSocket upgrade. The handshake frame carries app_id,
+    HMAC-SHA256 signature, nonce, and timestamp.
     """
     timestamp = int(time.time())
     signature = compute_signature(app_id, app_secret, "", nonce, timestamp, "")
@@ -343,28 +344,35 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
         return await self._connect_webhook()
 
     async def _connect_ws(self) -> bool:
-        """WebSocket connection with KSO-1 header auth + optional opcode handshake.
+        """WebSocket long-connection matching open-event-sdk protocol.
 
-        Strategy: Connect with KSO-1 signed headers (required for auth).
-        Then try to receive the first message within 10s:
-          - If we get a handshake reply (opcode=1, code=0), we're connected.
-          - If we get an event directly (opcode=2 or topic/operation), the
-            server authenticated us via headers and doesn't need a handshake.
-          - If we get nothing, send a handshake frame and wait for reply.
+        Protocol (matches Node.js open-event-sdk exactly):
+        1. KSO-1 signed headers on the WS upgrade request
+        2. X-Ack-Mode: required header for ACK mode
+        3. No handshake frame — auth is via HTTP headers only
+        4. Server sends WebSocket-level PINGs (~30s interval)
+        5. Server pushes events as bare JSON with topic/operation/nonce/signature
+        6. Client sends ACK: {"type":"ack","nonce":"...","code":200}
+
+        IMPORTANT: The app must have "长连接" event subscription enabled
+        on the WPS Open Platform developer dashboard, otherwise the
+        server accepts the connection but does not push events.
         """
         ws_url = f"{self._base_url.replace('https://', 'wss://').replace('http://', 'ws://')}/v7/event/ws"
-        uri = "/v7/event/ws"
-        headers = self._sign_ws_headers(uri)
 
         try:
-            # Use aiohttp (same as the working plugin)
             import aiohttp
+
+            headers = self._sign_ws_headers("/v7/event/ws")
+            headers["X-Ack-Mode"] = "required"
+
             self._ws_session = aiohttp.ClientSession()
-            self._ws_client = await self._ws_session.ws_connect(ws_url, headers=headers, heartbeat=None)
+            self._ws_client = await self._ws_session.ws_connect(
+                ws_url, headers=headers, heartbeat=None, autoping=False,
+            )
             self._ws_is_websockets_lib = False
 
-            # Auth is via KSO-1 headers — no handshake frame needed.
-            # The server may take a few seconds before pushing the first event.
+            # Connected — start recv loop
             self._connected = True
             self._stop_reconnect = False
             self._recv_task = asyncio.create_task(self._recv_loop())
@@ -372,10 +380,6 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
             logger.info("WPS Xiezuo: WebSocket connected (app_id=%s)", self._app_id)
             return True
 
-        except asyncio.TimeoutError:
-            logger.error("WPS Xiezuo: connection/handshake timed out")
-            await self._cleanup_ws()
-            return False
         except Exception as exc:
             logger.error("WPS Xiezuo: WS connection failed: %s: %s", type(exc).__name__, exc)
             await self._cleanup_ws()
@@ -423,7 +427,7 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
         logger.info("WPS Xiezuo: Webhook listening on 127.0.0.1:%d%s", port, path)
         return True
 
-    # ── WS header signing ────────────────────────────────────────
+    # ── WS header signing (matches open-event-sdk KSO-1) ────────
 
     def _sign_ws_headers(self, uri: str) -> dict:
         """KSO-1 signed headers for WS upgrade (matches open-event-sdk)."""
@@ -463,7 +467,10 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
                         except json.JSONDecodeError:
                             continue
                         await self._handle_ws_data(data)
-                    elif msg.type in (8, 256, 257):
+                    elif msg.type == 9:  # PING (WebSocket protocol level)
+                        logger.debug("WPS Xiezuo: WS PING, sending PONG")
+                        await self._ws_client.pong(msg.data)
+                    elif msg.type in (8, 256, 257):  # CLOSE, CLOSING, CLOSED
                         break
                     elif msg.type == 4:
                         logger.error("WPS Xiezuo: WS error: %s", self._ws_client.exception())
@@ -480,66 +487,46 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
     async def _handle_ws_data(self, data: dict) -> None:
         """Route a single decoded JSON message from the WPS event stream.
 
-        The WPS open-event-sdk uses opcode-based JSON frames:
-          opcode=1: handshake reply (handled in connect)
-          opcode=2: event (plain JSON in payload)
-          opcode=3: ping (respond with opcode=4 pong)
-          opcode=5: goaway
-        Or bare JSON with type="ping"/"ack"/"event" keys.
+        Matches open-event-sdk protocol exactly:
+        - Server sends WebSocket-level PINGs (handled in recv_loop)
+        - Server sends goaway messages: {"type":"goaway","reason":"..."}
+        - Server pushes events as bare JSON: {"topic":"...","operation":"...",
+          "nonce":"...","time":...,"signature":"...","encrypted_data":"..."}
+        - Client responds with ACK: {"type":"ack","nonce":"...","code":200}
         """
-        # Check for opcode frame format first
-        opcode = data.get("opcode", 0)
-        if opcode:
-            payload = data.get("payload", data.get("data", {}))
-            if isinstance(payload, str):
-                try:
-                    payload = json.loads(payload)
-                except json.JSONDecodeError:
-                    pass
+        msg_type = data.get("type", "")
 
-            if opcode == 3:  # ping
-                self._on_ping()
-                pong = json.dumps({"opcode": 4})
-                await self._send_ws(pong)
-                return
-            elif opcode == 5:  # goaway
-                logger.warning("WPS Xiezuo: received goaway: %s", payload)
-                self._connected = False
-                return
-            elif opcode == 2:  # event
-                if isinstance(payload, dict):
-                    await self._handle_inbound_event(payload)
-                return
-            elif opcode == 1:  # late handshake reply
-                logger.debug("WPS Xiezuo: late handshake reply: %s", payload)
-                return
-            else:
-                logger.debug("WPS Xiezuo: unknown opcode=%s", opcode)
-                return
-
-        # Fallback: bare JSON with type key
-        if data.get("type") == "ping":
-            self._on_ping()
-            await self._send_ws(json.dumps({"type": "pong"}))
-            return
-        if data.get("type") == "pong":
-            return
-        if data.get("type") == "ack":
+        # Handle goaway
+        if msg_type == "goaway":
+            reason = data.get("reason", "")
+            logger.warning("WPS Xiezuo: received goaway: reason=%s message=%s",
+                            reason, data.get("message", ""))
+            if reason == "connection_replaced":
+                self._stop_reconnect = True
+                logger.warning("WPS Xiezuo: connection replaced, stopping reconnect")
+            self._connected = False
             return
 
         # Event messages have topic + operation
         topic = data.get("topic", "")
         operation = data.get("operation", "")
         if not topic or not operation:
+            logger.debug("WPS Xiezuo: ignoring message without topic/operation: %s",
+                          json.dumps(data)[:200])
             return
 
-        self._on_ping()
+        # Process the event
         await self._handle_inbound_event(data)
 
-        # ACK if nonce present
+        # Send ACK if nonce present
         nonce = data.get("nonce", "")
         if nonce:
-            await self._send_ws(json.dumps({"type": "ack", "nonce": nonce, "code": 200}))
+            ack = {"type": "ack", "nonce": nonce, "code": 200}
+            if self._ws_client and not self._ws_is_websockets_lib:
+                await self._ws_client.send_json(ack)
+            else:
+                await self._send_ws(json.dumps(ack))
+            logger.debug("WPS Xiezuo: ACK sent nonce=%s", nonce)
 
     async def _send_ws(self, text: str) -> None:
         if not self._ws_client:
@@ -555,15 +542,41 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
     # ── Inbound event processing ─────────────────────────────────
 
     async def _handle_inbound_event(self, event: dict) -> None:
-        """Process a single inbound event (shared by WS and Webhook)."""
+        """Process a single inbound event (shared by WS and Webhook).
+
+        Matches open-event-sdk flow:
+        1. Verify event signature
+        2. Decrypt encrypted_data
+        3. Parse the decrypted JSON
+        4. Dispatch to handle_message()
+        """
         topic = event.get("topic", "")
         operation = event.get("operation", "")
         if topic != MESSAGE_TOPIC or operation != "create":
             return
 
-        # Decrypt if needed (webhook mode)
-        if self._enable_encryption:
-            event = await self._decrypt_event(event) or event
+        # Verify signature first (matches open-event-sdk behavior)
+        signature = event.get("signature", "")
+        nonce = event.get("nonce", "")
+        event_time = str(event.get("time", "0"))
+        encrypted_data = event.get("encrypted_data", "")
+
+        if signature and nonce:
+            ts = int(event_time) if event_time.isdigit() else 0
+            if not verify_signature(signature, self._app_id, self._app_secret,
+                                    topic, nonce, ts, encrypted_data):
+                logger.warning("WPS Xiezuo: signature verification failed for nonce=%s", nonce)
+                return
+
+        # Decrypt event data
+        if encrypted_data:
+            try:
+                decrypted = decrypt_event(encrypted_data, self._app_secret, nonce)
+                data = json.loads(decrypted)
+                event = {**event, "data": data}
+            except Exception as exc:
+                logger.error("WPS Xiezuo: decrypt failed: %s", exc)
+                return
 
         data = event.get("data", {})
         if not data:
@@ -626,42 +639,6 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
         chat_lock = self._get_chat_lock(chat_id or sender_id)
         async with chat_lock:
             await self.handle_message(msg_event)
-
-    async def _decrypt_event(self, event: dict) -> Optional[dict]:
-        """Verify signature and decrypt event data if encrypted."""
-        encrypted_data = event.get("encrypted_data", "")
-        nonce = event.get("nonce", "")
-        signature = event.get("signature", "")
-        topic = event.get("topic", "")
-        event_time = str(event.get("time", "0"))
-
-        if not encrypted_data or not nonce or not signature:
-            # Not encrypted — check for plain data field
-            data = event.get("data")
-            return {"data": data, **event} if isinstance(data, dict) else None
-
-        # Verify signature
-        ts = int(event_time) if event_time.isdigit() else 0
-        if not verify_signature(signature, self._app_id, self._app_secret,
-                                topic, nonce, ts, encrypted_data):
-            logger.warning("WPS Xiezuo: signature verification failed")
-            return None
-
-        # Try decrypting with app_secret first, then encrypt_key
-        keys = [self._app_secret]
-        if self._encrypt_key:
-            keys.append(self._encrypt_key)
-
-        for key in keys:
-            try:
-                decrypted = decrypt_event(encrypted_data, key, nonce)
-                if decrypted:
-                    data = json.loads(decrypted)
-                    return {**event, "data": data}
-            except Exception as exc:
-                logger.debug("WPS Xiezuo: decrypt failed with key: %s", exc)
-
-        return None
 
     # ── Lifecycle hooks (reaction-based feedback, like Feishu) ────
 
