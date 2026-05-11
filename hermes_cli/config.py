@@ -580,11 +580,23 @@ DEFAULT_CONFIG = {
         # website/docs/developer-guide/browser-supervisor.md.
         "dialog_policy": "must_respond",  # must_respond | auto_dismiss | auto_accept
         "dialog_timeout_s": 300,  # Safety auto-dismiss after N seconds under must_respond
+        "backend": "",  # "cloakbrowser" | "camofox" | "" (auto-detect from env vars)
         "camofox": {
             # When true, Hermes sends a stable profile-scoped userId to Camofox
             # so the server maps it to a persistent Firefox profile automatically.
             # When false (default), each session gets a random userId (ephemeral).
             "managed_persistence": False,
+        },
+        "cloakbrowser": {
+            # CloakBrowser — stealth Chromium with 49+ C++ fingerprint patches.
+            # Passes reCAPTCHA v3 (0.9), Cloudflare Turnstile, FingerprintJS, etc.
+            # Activate by setting CLOAKBROWSER_MODE=local or browser.backend=cloakbrowser.
+            "headless": True,
+            "humanize": False,  # Human-like mouse/keyboard behavior
+            "human_preset": "default",  # "default" | "careful"
+            "fingerprint_seed": "",  # Empty=random, int=deterministic identity
+            "proxy": "",  # HTTP or SOCKS5 proxy URL
+            "geoip": False,  # Auto-detect timezone/locale from proxy IP
         },
     },
 
@@ -1976,6 +1988,30 @@ OPTIONAL_ENV_VARS = {
         "description": "Camofox browser server URL for local anti-detection browsing (e.g. http://localhost:9377)",
         "prompt": "Camofox server URL",
         "url": "https://github.com/jo-inc/camofox-browser",
+        "tools": ["browser_navigate", "browser_click"],
+        "password": False,
+        "category": "tool",
+    },
+    "CLOAKBROWSER_MODE": {
+        "description": "Set to 'local' to use CloakBrowser as the stealth browser backend (anti-detection Chromium)",
+        "prompt": "CloakBrowser mode (local to activate)",
+        "url": "https://github.com/CloakHQ/CloakBrowser",
+        "tools": ["browser_navigate", "browser_click"],
+        "password": False,
+        "category": "tool",
+    },
+    "CLOAKBROWSER_PROXY": {
+        "description": "HTTP or SOCKS5 proxy URL for CloakBrowser (e.g. socks5://user:pass@proxy:1080)",
+        "prompt": "CloakBrowser proxy URL",
+        "url": "https://github.com/CloakHQ/CloakBrowser",
+        "tools": ["browser_navigate", "browser_click"],
+        "password": True,
+        "category": "tool",
+    },
+    "CLOAKBROWSER_HUMANIZE": {
+        "description": "Enable human-like mouse/keyboard behavior in CloakBrowser (true/false)",
+        "prompt": "CloakBrowser humanize",
+        "url": "https://github.com/CloakHQ/CloakBrowser",
         "tools": ["browser_navigate", "browser_click"],
         "password": False,
         "category": "tool",
