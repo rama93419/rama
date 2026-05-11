@@ -14065,6 +14065,16 @@ class GatewayRunner:
         def _status_callback_sync(event_type: str, message: str) -> None:
             if not _status_adapter or not _run_still_current():
                 return
+            # Suppress internal retry/prefill status messages that should
+            # not be shown to end users in chat platforms.
+            _suppressed_prefixes = (
+                "↻ Thinking-only",
+                "⚠️ Empty/",
+                "⚠️ Max retries",
+                "❌ Max retries",
+            )
+            if any(message.startswith(p) for p in _suppressed_prefixes):
+                return
             try:
                 _fut = asyncio.run_coroutine_threadsafe(
                     _status_adapter.send(
