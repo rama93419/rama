@@ -8206,7 +8206,8 @@ class GatewayRunner:
 
         if not canonical_cmd:
             return None
-        policy = _policy_for_source(self.config, source)
+        config = getattr(self, "config", {})
+        policy = _policy_for_source(config, source)
         if not policy.enabled or policy.can_run(source.user_id, canonical_cmd):
             return None
         logger.info(
@@ -10044,7 +10045,17 @@ class GatewayRunner:
             _, cleaned = adapter.extract_images(response)
             local_files, _ = adapter.extract_local_files(cleaned)
 
-            _thread_meta = self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
+            thread_meta_fn = getattr(self, "_thread_metadata_for_source", None)
+            reply_anchor_fn = getattr(self, "_reply_anchor_for_event", None)
+            if callable(thread_meta_fn):
+                reply_anchor = reply_anchor_fn(event) if callable(reply_anchor_fn) else None
+                _thread_meta = thread_meta_fn(event.source, reply_anchor)
+            else:
+                _thread_meta = (
+                    {"thread_id": event.source.thread_id}
+                    if getattr(event.source, "thread_id", None)
+                    else None
+                )
 
             from gateway.platforms.base import should_send_media_as_audio
 
