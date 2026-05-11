@@ -2334,7 +2334,7 @@ class AIAgent:
                 self._ollama_num_ctx = int(_ollama_num_ctx_override)
             except (TypeError, ValueError):
                 logger.debug("Invalid ollama_num_ctx config value: %r", _ollama_num_ctx_override)
-        if self._ollama_num_ctx is None and self.base_url and is_local_endpoint(self.base_url):
+        if self._ollama_num_ctx is None and self.base_url and is_local_endpoint(self.base_url) and self.provider not in ("custom", "litellm"):
             try:
                 _detected = query_ollama_num_ctx(self.model, self.base_url, api_key=self.api_key or "")
                 if _detected and _detected > 0:
@@ -3644,6 +3644,11 @@ class AIAgent:
 
     def _is_ollama_glm_backend(self) -> bool:
         """Detect the narrow backend family affected by Ollama/GLM stop misreports."""
+        # Explicit "custom" or "litellm" provider means the user pointed Hermes
+        # at their own proxy (LiteLLM, OpenAI-compatible gateway, etc.) — not raw
+        # Ollama.  Skip the workaround to avoid false positives on private IPs.
+        if self.provider in ("custom", "litellm"):
+            return False
         model_lower = (self.model or "").lower()
         provider_lower = (self.provider or "").lower()
         if "glm" not in model_lower and provider_lower != "zai":
