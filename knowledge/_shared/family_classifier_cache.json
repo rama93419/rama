@@ -1,0 +1,66 @@
+{
+  "schema_version": "60b73596b95e75c78d59a2400e204bebeeb792b5ae9e4dc10dc686f263b27710",
+  "entries": {
+    "c2d7e9099433171dbfa10bd5912d6e718d3fabd00cd1f718309a53ac88e2205f": {
+      "family_name": "investigation",
+      "confidence": 0.9,
+      "rationale": "The scenario involves analyzing the recent trends of a specific stock, which aligns with the investigation family focused on examining and understanding data or events.",
+      "alternatives": [
+        {
+          "family_name": "game",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "agent_task",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "simulation",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "artifact_editing",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "workflow",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "negotiation",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "schema_evolution",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "tool_fragility",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "operator_loop",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        },
+        {
+          "family_name": "coordination",
+          "confidence": 0.0,
+          "rationale": "LLM classifier selected a different family"
+        }
+      ],
+      "no_signals_matched": false,
+      "llm_classifier_used": true,
+      "llm_classifier_attempted": false,
+      "cached_at": "2026-05-05T18:04:22.317918+00:00"
+    }
+  }
+}

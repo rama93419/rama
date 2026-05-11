@@ -7,6 +7,9 @@ Jaccard similarity reranking and trust-weighted scoring.
 from __future__ import annotations
 
 import math
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -19,8 +22,52 @@ except ImportError:
     import holographic as hrr  # type: ignore[no-redef]
 
 
+class TTL_LRU_Cache:
+    """Simple LRU cache with TTL support for fact retrieval results."""
+
+    def __init__(self, max_size: int = 64, ttl_seconds: int = 300):
+        self._max_size = max_size
+        self._ttl = ttl_seconds
+        self._cache: OrderedDict = OrderedDict()
+        self._lock = threading.RLock()
+
+    def _make_key(self, query: str, category, min_trust: float, limit: int) -> tuple:
+        return (query.strip().lower(), category, round(min_trust, 2), limit)
+
+    def get(self, query: str, category, min_trust: float, limit: int) -> list[dict] | None:
+        key = self._make_key(query, category, min_trust, limit)
+        with self._lock:
+            if key not in self._cache:
+                return None
+            entry_time, results = self._cache[key]
+            if time.time() - entry_time > self._ttl:
+                del self._cache[key]
+                return None
+            # Move to end (most recently used)
+            self._cache.move_to_end(key)
+            return results
+
+    def set(self, query: str, category, min_trust: float, limit: int, results: list[dict]) -> None:
+        key = self._make_key(query, category, min_trust, limit)
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            else:
+                if len(self._cache) >= self._max_size:
+                    self._cache.popitem(last=False)  # Remove oldest (LRU)
+            self._cache[key] = (time.time(), results)
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"size": len(self._cache), "max_size": self._max_size, "ttl": self._ttl}
+
+
 class FactRetriever:
-    """Multi-strategy fact retrieval with trust-weighted scoring."""
+    """Multi-strategy fact retrieval with trust-weighted scoring and LRU-TTL caching."""
 
     def __init__(
         self,
@@ -30,6 +77,8 @@ class FactRetriever:
         jaccard_weight: float = 0.3,
         hrr_weight: float = 0.3,
         hrr_dim: int = 1024,
+        cache_size: int = 64,
+        cache_ttl_seconds: int = 300,
     ):
         self.store = store
         self.half_life = temporal_decay_half_life
@@ -45,6 +94,9 @@ class FactRetriever:
         self.jaccard_weight = jaccard_weight
         self.hrr_weight = hrr_weight
 
+        # Initialize LRU-TTL cache for search results
+        self._cache = TTL_LRU_Cache(max_size=cache_size, ttl_seconds=cache_ttl_seconds)
+
     def search(
         self,
         query: str,
@@ -55,13 +107,19 @@ class FactRetriever:
         """Hybrid search: FTS5 candidates → Jaccard rerank → trust weighting.
 
         Pipeline:
-        1. FTS5 search: Get limit*3 candidates from SQLite full-text search
-        2. Jaccard boost: Token overlap between query and fact content
-        3. Trust weighting: final_score = relevance * trust_score
-        4. Temporal decay (optional): decay = 0.5^(age_days / half_life)
+        1. Cache lookup: Return cached results if available and not expired
+        2. FTS5 search: Get limit*3 candidates from SQLite full-text search
+        3. Jaccard boost: Token overlap between query and fact content
+        4. Trust weighting: final_score = relevance * trust_score
+        5. Temporal decay (optional): decay = 0.5^(age_days / half_life)
 
         Returns list of dicts with fact data + 'score' field, sorted by score desc.
         """
+        # Check cache first
+        cached = self._cache.get(query, category, min_trust, limit)
+        if cached is not None:
+            return cached
+
         # Stage 1: Get FTS5 candidates (more than limit for reranking headroom)
         candidates = self._fts_candidates(query, category, min_trust, limit * 3)
 
@@ -109,6 +167,9 @@ class FactRetriever:
         # Strip raw HRR bytes — callers expect JSON-serializable dicts
         for fact in results:
             fact.pop("hrr_vector", None)
+
+        # Write to cache
+        self._cache.set(query, category, min_trust, limit, results)
         return results
 
     def probe(

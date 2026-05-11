@@ -89,6 +89,48 @@ FACT_FEEDBACK_SCHEMA = {
     },
 }
 
+FACT_RECALL_SCHEMA = {
+    "name": "fact_recall",
+    "description": (
+        "Fast memory recall for high-frequency queries. "
+        "Simplified interface for the most common retrieval patterns.\n\n"
+        "PRESET modes (pick one):\n"
+        "• quick — Natural language query, returns top results (alias for fact_store search)\n"
+        "• user_pref — All user preferences and settings\n"
+        "• project — All project-specific facts and configurations\n"
+        "• tool — Tool preferences and usage patterns\n"
+        "• critical — Only critical/high-trust facts (is_critical=1)\n"
+        "• recent — Facts updated in the last N days\n\n"
+        "Use this instead of fact_store for simple lookups. "
+        "Complex queries (reason, contradict, probe) still use fact_store."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["quick", "user_pref", "project", "tool", "critical", "recent"],
+                "description": "Recall preset mode.",
+            },
+            "query": {
+                "type": "string",
+                "description": "Search query (required for mode='quick').",
+            },
+            "days": {
+                "type": "integer",
+                "description": "Days to look back for mode='recent' (default: 7).",
+                "default": 7,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Max results (default: 10).",
+                "default": 10,
+            },
+        },
+        "required": ["mode"],
+    },
+}
+
 
 # ---------------------------------------------------------------------------
 # Config
@@ -153,6 +195,8 @@ class HolographicMemoryProvider(MemoryProvider):
             {"key": "auto_extract", "description": "Auto-extract facts at session end", "default": "false", "choices": ["true", "false"]},
             {"key": "default_trust", "description": "Default trust score for new facts", "default": "0.5"},
             {"key": "hrr_dim", "description": "HRR vector dimensions", "default": "1024"},
+            {"key": "cache_size", "description": "LRU cache max entries for fact retrieval", "default": "64"},
+            {"key": "cache_ttl_seconds", "description": "Cache TTL in seconds (0 to disable)", "default": "300"},
         ]
 
     def initialize(self, session_id: str, **kwargs) -> None:
@@ -168,15 +212,23 @@ class HolographicMemoryProvider(MemoryProvider):
             db_path = db_path.replace("${HERMES_HOME}", _hermes_home)
         default_trust = float(self._config.get("default_trust", 0.5))
         hrr_dim = int(self._config.get("hrr_dim", 1024))
+        fts_weight = float(self._config.get("fts_weight", 0.4))
+        jaccard_weight = float(self._config.get("jaccard_weight", 0.3))
         hrr_weight = float(self._config.get("hrr_weight", 0.3))
         temporal_decay = int(self._config.get("temporal_decay_half_life", 0))
+        cache_size = int(self._config.get("cache_size", 64))
+        cache_ttl = int(self._config.get("cache_ttl_seconds", 300))
 
         self._store = MemoryStore(db_path=db_path, default_trust=default_trust, hrr_dim=hrr_dim)
         self._retriever = FactRetriever(
             store=self._store,
             temporal_decay_half_life=temporal_decay,
+            fts_weight=fts_weight,
+            jaccard_weight=jaccard_weight,
             hrr_weight=hrr_weight,
             hrr_dim=hrr_dim,
+            cache_size=cache_size,
+            cache_ttl_seconds=cache_ttl,
         )
         self._session_id = session_id
 
@@ -225,13 +277,15 @@ class HolographicMemoryProvider(MemoryProvider):
         pass
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
-        return [FACT_STORE_SCHEMA, FACT_FEEDBACK_SCHEMA]
+        return [FACT_STORE_SCHEMA, FACT_FEEDBACK_SCHEMA, FACT_RECALL_SCHEMA]
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "fact_store":
             return self._handle_fact_store(args)
         elif tool_name == "fact_feedback":
             return self._handle_fact_feedback(args)
+        elif tool_name == "fact_recall":
+            return self._handle_fact_recall(args)
         return tool_error(f"Unknown tool: {tool_name}")
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
@@ -351,6 +405,74 @@ class HolographicMemoryProvider(MemoryProvider):
             return json.dumps(result)
         except KeyError as exc:
             return tool_error(f"Missing required argument: {exc}")
+        except Exception as exc:
+            return tool_error(str(exc))
+
+    def _handle_fact_recall(self, args: dict) -> str:
+        """Handle fast recall for high-frequency query patterns."""
+        try:
+            mode = args.get("mode", "quick")
+            limit = int(args.get("limit", 10))
+
+            if mode == "quick":
+                # Natural language query
+                query = args.get("query", "")
+                if not query:
+                    return tool_error("mode='quick' requires 'query'")
+                results = self._retriever.search(query, limit=limit)
+                return json.dumps({"mode": "quick", "query": query, "count": len(results), "results": results})
+
+            elif mode == "user_pref":
+                # User preferences
+                results = self._retriever.search("", category="user_pref", limit=limit)
+                return json.dumps({"mode": "user_pref", "count": len(results), "results": results})
+
+            elif mode == "project":
+                # Project facts
+                results = self._retriever.search("", category="project", limit=limit)
+                return json.dumps({"mode": "project", "count": len(results), "results": results})
+
+            elif mode == "tool":
+                # Tool preferences
+                results = self._retriever.search("", category="tool", limit=limit)
+                return json.dumps({"mode": "tool", "count": len(results), "results": results})
+
+            elif mode == "critical":
+                # Critical facts only (high trust + is_critical flag)
+                if not self._store:
+                    return tool_error("Store not initialized")
+                conn = self._store._conn
+                rows = conn.execute("""
+                    SELECT fact_id, content, category, tags, trust_score,
+                           retrieval_count, helpful_count, created_at, updated_at
+                    FROM facts
+                    WHERE is_critical = 1 AND trust_score >= 0.7
+                    ORDER BY trust_score DESC
+                    LIMIT ?
+                """, (limit,)).fetchall()
+                facts = [dict(r) for r in rows]
+                return json.dumps({"mode": "critical", "count": len(facts), "results": facts})
+
+            elif mode == "recent":
+                # Recent updates
+                days = int(args.get("days", 7))
+                if not self._store:
+                    return tool_error("Store not initialized")
+                conn = self._store._conn
+                rows = conn.execute("""
+                    SELECT fact_id, content, category, tags, trust_score,
+                           retrieval_count, helpful_count, created_at, updated_at
+                    FROM facts
+                    WHERE updated_at >= datetime('now', '-' || ? || ' days')
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                """, (days, limit)).fetchall()
+                facts = [dict(r) for r in rows]
+                return json.dumps({"mode": "recent", "days": days, "count": len(facts), "results": facts})
+
+            else:
+                return tool_error(f"Unknown recall mode: {mode}")
+
         except Exception as exc:
             return tool_error(str(exc))
 
